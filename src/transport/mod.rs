@@ -1,4 +1,7 @@
+pub mod grpc;
+pub mod httpupgrade;
 pub mod prefixed;
+pub mod proxy_proto;
 pub mod reality;
 pub mod tls;
 pub mod ws;
@@ -13,7 +16,7 @@ use tokio_rustls::server::TlsStream;
 
 use crate::transport::prefixed::PrefixedStream;
 
-/// Metadata extracted from the transport layer (TCP / TLS / REALITY) for protocol handlers and fallbacks.
+/// Metadata extracted from the transport layer (TCP / TLS / REALITY / PROXY protocol).
 #[derive(Debug, Clone)]
 pub struct ConnectionMeta {
     pub peer_addr: SocketAddr,

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -17,11 +18,50 @@ pub struct XrayConfig {
     pub log: Option<LogConfig>,
     pub stats: Option<serde_json::Value>,
     pub api: Option<ApiConfig>,
+    pub policy: Option<PolicyConfig>,
     #[serde(default)]
     pub inbounds: Vec<InboundConfig>,
     #[serde(default)]
     pub outbounds: Vec<OutboundConfig>,
     pub routing: Option<RoutingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyConfig {
+    #[serde(default)]
+    pub levels: HashMap<String, PolicyLevel>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyLevel {
+    pub handshake: Option<u64>,
+    pub conn_idle: Option<u64>,
+    pub uplink_only: Option<u64>,
+    pub downlink_only: Option<u64>,
+}
+
+impl XrayConfig {
+    pub fn handshake_timeout(&self) -> Duration {
+        self.policy
+            .as_ref()
+            .and_then(|p| p.levels.get("0"))
+            .and_then(|l| l.handshake)
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs)
+            .unwrap_or(crate::net::idle::HANDSHAKE_TIMEOUT)
+    }
+
+    pub fn conn_idle_timeout(&self) -> Duration {
+        self.policy
+            .as_ref()
+            .and_then(|p| p.levels.get("0"))
+            .and_then(|l| l.conn_idle)
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs)
+            .unwrap_or(crate::net::idle::CONN_IDLE_TIMEOUT)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,7 +70,7 @@ pub struct ApiConfig {
     #[serde(default = "default_api_tag")]
     pub tag: String,
     /// Optional direct bind address (`127.0.0.1:10085`). If omitted, oxray looks for a
-    /// `dokodemo-door` inbound matching `api.tag` (or routed to `api.tag`).
+    /// `dokodemo-door` inbound matching `api.tag`.
     pub listen: Option<String>,
     #[serde(default)]
     pub services: Vec<String>,
@@ -155,7 +195,6 @@ pub struct FallbackConfig {
     pub xver: u8,
 }
 
-/// Alias preserved for compatibility with earlier module imports.
 pub type VlessFallbackConfig = FallbackConfig;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,8 +226,19 @@ pub struct StreamSettings {
     pub security: Option<String>,
     pub tls_settings: Option<TlsSettings>,
     pub reality_settings: Option<RealitySettings>,
+    #[serde(alias = "rawSettings")]
+    pub tcp_settings: Option<TcpSettings>,
     pub ws_settings: Option<WsSettings>,
+    pub httpupgrade_settings: Option<HttpUpgradeSettings>,
+    pub grpc_settings: Option<GrpcSettings>,
     pub sockopt: Option<SockoptConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TcpSettings {
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -218,7 +268,6 @@ pub struct TlsCertificateConfig {
 pub struct RealitySettings {
     #[serde(default)]
     pub show: bool,
-    /// Camouflage target address (`host:port` or port number), also accepted as `target` in newer Xray configs.
     #[serde(alias = "target")]
     pub dest: Option<FallbackDest>,
     #[serde(default)]
@@ -230,7 +279,6 @@ pub struct RealitySettings {
     pub min_client_ver: String,
     #[serde(default)]
     pub max_client_ver: String,
-    /// Maximum allowed clock skew in milliseconds (0 disables check, matching Xray-core).
     #[serde(default)]
     pub max_time_diff: u64,
     #[serde(default)]
@@ -294,9 +342,30 @@ pub struct WsSettings {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct HttpUpgradeSettings {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GrpcSettings {
+    pub service_name: Option<String>,
+    #[serde(default)]
+    pub multi_mode: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct SockoptConfig {
     pub tcp_no_delay: Option<bool>,
     pub tcp_keep_alive_interval: Option<u64>,
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -304,6 +373,7 @@ pub struct SockoptConfig {
 pub struct OutboundConfig {
     pub tag: Option<String>,
     pub protocol: String,
+    pub send_through: Option<String>,
     #[serde(default)]
     pub settings: serde_json::Value,
 }
@@ -364,6 +434,7 @@ impl XrayConfig {
             cfg.outbounds.push(OutboundConfig {
                 tag: Some("direct".to_string()),
                 protocol: "freedom".to_string(),
+                send_through: None,
                 settings: serde_json::Value::Null,
             });
         }
@@ -438,9 +509,7 @@ impl XrayConfig {
                     crate::protocol::shadowsocks::validate_settings(&settings)
                         .with_context(|| format!("{tag}: invalid shadowsocks 2022 settings"))?;
                 }
-                "dokodemo-door" if api_tag == Some(tag.as_str()) => {
-                    // API listener inbound in standard Xray-core config format
-                }
+                "dokodemo-door" if api_tag == Some(tag.as_str()) => {}
                 other => bail!(
                     "{tag}: unsupported inbound protocol '{other}' (currently supported: vless, trojan, shadowsocks)"
                 ),
@@ -452,9 +521,12 @@ impl XrayConfig {
                     .as_deref()
                     .unwrap_or("tcp")
                     .to_ascii_lowercase();
-                if net != "tcp" && net != "raw" && net != "ws" && net != "websocket" {
+                if !matches!(
+                    net.as_str(),
+                    "tcp" | "raw" | "ws" | "websocket" | "httpupgrade" | "grpc"
+                ) {
                     bail!(
-                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw, ws/websocket)"
+                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw, ws, httpupgrade, grpc)"
                     );
                 }
 
@@ -503,6 +575,12 @@ impl XrayConfig {
                 .tag
                 .clone()
                 .unwrap_or_else(|| format!("outbound[{idx}]"));
+            if let Some(st) = &outbound.send_through {
+                if !st.is_empty() && st != "0.0.0.0" && st != "::" {
+                    st.parse::<IpAddr>()
+                        .with_context(|| format!("{tag}: invalid sendThrough IP '{st}'"))?;
+                }
+            }
             let proto = outbound.protocol.to_ascii_lowercase();
             if proto != "freedom" && proto != "blackhole" {
                 bail!(

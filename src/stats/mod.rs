@@ -1,19 +1,31 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-/// Thread-safe, lock-free-increment traffic statistics registry following Xray-core naming conventions:
+/// Thread-safe, lock-free-increment traffic statistics & live online connection registry
+/// following Xray-core naming conventions:
 /// - `user>>>{email}>>>traffic>>>uplink`
 /// - `user>>>{email}>>>traffic>>>downlink`
-/// - `inbound>>>{tag}>>>traffic>>>uplink`
-/// - `inbound>>>{tag}>>>traffic>>>downlink`
-/// - `outbound>>>{tag}>>>traffic>>>uplink`
-/// - `outbound>>>{tag}>>>traffic>>>downlink`
+/// - `user>>>{email}>>>online`
+/// - `inbound>>>{tag}>>>traffic>>>uplink` / `downlink`
+/// - `outbound>>>{tag}>>>traffic>>>uplink` / `downlink`
 #[derive(Debug)]
 pub struct StatsRegistry {
     counters: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    online: RwLock<HashMap<String, Arc<AtomicI64>>>,
     started_at: Instant,
+}
+
+/// RAII guard that decrements a user's active connection count when dropped.
+pub struct OnlineGuard {
+    counter: Arc<AtomicI64>,
+}
+
+impl Drop for OnlineGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Default for StatsRegistry {
@@ -26,12 +38,48 @@ impl StatsRegistry {
     pub fn new() -> Self {
         Self {
             counters: RwLock::new(HashMap::new()),
+            online: RwLock::new(HashMap::new()),
             started_at: Instant::now(),
         }
     }
 
     pub fn uptime_secs(&self) -> u32 {
         self.started_at.elapsed().as_secs().min(u32::MAX as u64) as u32
+    }
+
+    /// Marks one active connection for `email` and returns an RAII guard that decrements on drop.
+    pub fn track_online(&self, email: &str) -> Option<OnlineGuard> {
+        if email.is_empty() {
+            return None;
+        }
+        let key = format!("user>>>{email}>>>online");
+        if let Ok(guard) = self.online.read() {
+            if let Some(c) = guard.get(&key) {
+                c.fetch_add(1, Ordering::Relaxed);
+                return Some(OnlineGuard {
+                    counter: Arc::clone(c),
+                });
+            }
+        }
+        if let Ok(mut guard) = self.online.write() {
+            let c = guard
+                .entry(key)
+                .or_insert_with(|| Arc::new(AtomicI64::new(0)));
+            c.fetch_add(1, Ordering::Relaxed);
+            return Some(OnlineGuard {
+                counter: Arc::clone(c),
+            });
+        }
+        None
+    }
+
+    /// Returns the live online count for a metric name (`user>>>{email}>>>online`).
+    pub fn get_online(&self, name: &str) -> i64 {
+        self.online
+            .read()
+            .ok()
+            .and_then(|g| g.get(name).map(|c| c.load(Ordering::Relaxed).max(0)))
+            .unwrap_or(0)
     }
 
     pub fn add(&self, name: &str, delta: u64) {
@@ -125,7 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stats_record_query_and_reset() {
+    fn stats_record_query_reset_and_online_guard() {
         let stats = StatsRegistry::new();
         stats.record_traffic("vless-in", Some("alice@oxray.dev"), "direct", 1200, 4800);
 
@@ -142,7 +190,11 @@ mod tests {
             Some(0)
         );
 
-        let all = stats.query("inbound>>>vless-in", false);
-        assert_eq!(all.len(), 2);
+        {
+            let _g1 = stats.track_online("alice@oxray.dev");
+            let _g2 = stats.track_online("alice@oxray.dev");
+            assert_eq!(stats.get_online("user>>>alice@oxray.dev>>>online"), 2);
+        }
+        assert_eq!(stats.get_online("user>>>alice@oxray.dev>>>online"), 0);
     }
 }

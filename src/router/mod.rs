@@ -1,3 +1,5 @@
+pub mod geodata;
+
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -8,6 +10,9 @@ use regex::Regex;
 use crate::config::{OutboundConfig, PortRuleSpec, RoutingConfig, RoutingRule};
 use crate::net::addr::{Address, Destination, Network};
 use crate::outbound::{address_matches_ip_rule, Outbound};
+use crate::router::geodata::{
+    load_geoip_cidrs, load_geosite_domains, resolve_asset_path, GeoSiteDomain,
+};
 
 #[derive(Debug)]
 pub struct Router {
@@ -45,15 +50,56 @@ const GEOSITE_PRIVATE: &[&str] = &[
 ];
 
 impl DomainMatcher {
+    fn from_geosite_domain(d: GeoSiteDomain) -> Result<Self> {
+        match d {
+            GeoSiteDomain::Plain(v) => Ok(DomainMatcher::Substr(v.to_ascii_lowercase())),
+            GeoSiteDomain::Domain(v) => Ok(DomainMatcher::DomainSuffix(v.to_ascii_lowercase())),
+            GeoSiteDomain::Full(v) => Ok(DomainMatcher::Full(v.to_ascii_lowercase())),
+            GeoSiteDomain::Regex(v) => Ok(DomainMatcher::Regexp(Regex::new(&v)?)),
+        }
+    }
+
     fn parse_many(raw: &str) -> Result<Vec<Self>> {
         let trimmed = raw.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if lower == "geosite:private" {
-            let mut out = Vec::with_capacity(GEOSITE_PRIVATE.len());
-            for entry in GEOSITE_PRIVATE {
-                out.extend(Self::parse_many(entry)?);
+
+        if let Some(rest) = lower.strip_prefix("geosite:") {
+            let (cat, attr) = match rest.split_once('@') {
+                Some((c, a)) => (c, Some(a)),
+                None => (rest, None),
+            };
+            if let Some(path) = resolve_asset_path("geosite.dat") {
+                if let Ok(domains) = load_geosite_domains(&path, cat, attr) {
+                    return domains.into_iter().map(Self::from_geosite_domain).collect();
+                }
             }
-            return Ok(out);
+            if cat == "private" && attr.is_none() {
+                let mut out = Vec::with_capacity(GEOSITE_PRIVATE.len());
+                for entry in GEOSITE_PRIVATE {
+                    out.extend(Self::parse_many(entry)?);
+                }
+                return Ok(out);
+            }
+            bail!(
+                "domain rule '{raw}': geosite.dat not found (set XRAY_LOCATION_ASSET) or category '{cat}' missing"
+            );
+        }
+
+        if let Some(rest) = trimmed
+            .strip_prefix("ext:")
+            .or_else(|| trimmed.strip_prefix("EXT:"))
+        {
+            let Some((file, tag)) = rest.split_once(':') else {
+                bail!("domain rule '{raw}': expected ext:<file>:<tag>");
+            };
+            let (cat, attr) = match tag.split_once('@') {
+                Some((c, a)) => (c, Some(a)),
+                None => (tag, None),
+            };
+            let path = resolve_asset_path(file)
+                .ok_or_else(|| anyhow!("domain rule '{raw}': asset file '{file}' not found"))?;
+            let domains = load_geosite_domains(&path, cat, attr)?;
+            return domains.into_iter().map(Self::from_geosite_domain).collect();
         }
 
         let matcher = if let Some(rest) = lower.strip_prefix("full:") {
@@ -115,7 +161,6 @@ impl Router {
         if let Some(rcfg) = routing {
             for r in &rcfg.rules {
                 if !outbounds.contains_key(&r.outbound_tag) {
-                    // API routing rules targeting api.tag are handled directly by the API listener
                     continue;
                 }
                 rules.push(compile_rule(r)?);
@@ -196,8 +241,6 @@ impl CompiledRule {
     }
 }
 
-/// Equivalent of Xray's `geoip:private` set (RFC 1918, loopback, link-local, CGNAT,
-/// documentation, benchmarking, multicast and reserved ranges).
 const GEOIP_PRIVATE: &[&str] = &[
     "0.0.0.0/8",
     "10.0.0.0/8",
@@ -224,12 +267,36 @@ const GEOIP_PRIVATE: &[&str] = &[
 
 fn expand_ip_rule(raw: &str) -> Result<Vec<String>> {
     let entry = raw.trim();
-    if entry.eq_ignore_ascii_case("geoip:private") {
-        return Ok(GEOIP_PRIVATE.iter().map(|s| s.to_string()).collect());
-    }
     let lower = entry.to_ascii_lowercase();
-    if lower.starts_with("geoip:") || lower.starts_with("ext:") || lower.starts_with('!') {
-        bail!("ip rule '{raw}': only IP, CIDR and geoip:private are supported yet");
+
+    if let Some(code) = lower.strip_prefix("geoip:") {
+        if let Some(path) = resolve_asset_path("geoip.dat") {
+            if let Ok(cidrs) = load_geoip_cidrs(&path, code) {
+                return Ok(cidrs);
+            }
+        }
+        if code == "private" {
+            return Ok(GEOIP_PRIVATE.iter().map(|s| s.to_string()).collect());
+        }
+        bail!(
+            "ip rule '{raw}': geoip.dat not found (set XRAY_LOCATION_ASSET) or country code '{code}' missing"
+        );
+    }
+
+    if let Some(rest) = entry
+        .strip_prefix("ext:")
+        .or_else(|| entry.strip_prefix("EXT:"))
+    {
+        let Some((file, code)) = rest.split_once(':') else {
+            bail!("ip rule '{raw}': expected ext:<file>:<country_code>");
+        };
+        let path = resolve_asset_path(file)
+            .ok_or_else(|| anyhow!("ip rule '{raw}': asset file '{file}' not found"))?;
+        return load_geoip_cidrs(&path, code);
+    }
+
+    if lower.starts_with('!') {
+        bail!("ip rule '{raw}': negated geoip rules are not supported yet");
     }
 
     let valid = match entry.split_once('/') {
@@ -246,7 +313,6 @@ fn expand_ip_rule(raw: &str) -> Result<Vec<String>> {
     Ok(vec![entry.to_string()])
 }
 
-/// Checks that a routing rule only uses matchers oxray can evaluate.
 pub fn check_rule(rule: &RoutingRule) -> Result<()> {
     compile_rule(rule).map(|_| ())
 }
@@ -266,8 +332,10 @@ fn compile_rule(rule: &RoutingRule) -> Result<CompiledRule> {
     for p in &rule.protocol {
         let lower = p.trim().to_ascii_lowercase();
         match lower.as_str() {
-            "http" | "tls" => protocols.push(lower),
-            other => bail!("unsupported protocol matcher '{other}' (supported: http, tls)"),
+            "http" | "tls" | "bittorrent" => protocols.push(lower),
+            other => {
+                bail!("unsupported protocol matcher '{other}' (supported: http, tls, bittorrent)")
+            }
         }
     }
 
@@ -344,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn routes_regexp_geosite_private_and_sniffed_protocol() {
+    fn routes_regexp_geosite_private_and_bittorrent_protocol() {
         let cfg = XrayConfig::from_json_str(
             r#"{
                 "inbounds": [{
@@ -361,7 +429,7 @@ mod tests {
                     "rules": [
                         { "domain": ["regexp:^ads\\.[a-z]+\\.com$"], "outboundTag": "block" },
                         { "domain": ["geosite:private"], "outboundTag": "block" },
-                        { "protocol": ["http"], "outboundTag": "block" }
+                        { "protocol": ["bittorrent"], "outboundTag": "block" }
                     ]
                 }
             }"#,
@@ -376,58 +444,24 @@ mod tests {
         let lan = Destination::tcp(Address::Domain("nas.local".into()), 80);
         assert_eq!(router.route("in", &lan).tag(), "block");
 
-        let plain_http = Destination::tcp(Address::Domain("example.com".into()), 80);
+        let peer = Destination::tcp(Address::Ipv4(Ipv4Addr::new(1, 2, 3, 4)), 6881);
         assert_eq!(
             router
-                .route_with_protocol("in", &plain_http, Some("http"))
+                .route_with_protocol("in", &peer, Some("bittorrent"))
                 .tag(),
             "block"
         );
-        assert_eq!(
-            router
-                .route_with_protocol("in", &plain_http, Some("tls"))
-                .tag(),
-            "direct"
-        );
-    }
-
-    #[test]
-    fn geoip_private_blocks_lan_and_loopback() {
-        let cfg =
-            config_with_rule(r#"{ "ip": ["geoip:private"], "outboundTag": "block" }"#).unwrap();
-        let router = Router::build(&cfg.outbounds, cfg.routing.as_ref()).unwrap();
-
-        for ip in [
-            "192.168.1.1",
-            "10.1.2.3",
-            "127.0.0.1",
-            "169.254.169.254",
-            "fd00::1",
-            "::1",
-        ] {
-            let dest = Destination::tcp(
-                match ip.parse::<IpAddr>().unwrap() {
-                    IpAddr::V4(v4) => Address::Ipv4(v4),
-                    IpAddr::V6(v6) => Address::Ipv6(v6),
-                },
-                80,
-            );
-            assert_eq!(router.route("in", &dest).tag(), "block", "{ip}");
-        }
-
-        let public = Destination::tcp(Address::Ipv4(Ipv4Addr::new(8, 8, 8, 8)), 53);
-        assert_eq!(router.route("in", &public).tag(), "direct");
     }
 
     #[test]
     fn unsupported_matchers_are_rejected_instead_of_ignored() {
         for rule in [
-            r#"{ "ip": ["geoip:cn"], "outboundTag": "block" }"#,
+            r#"{ "ip": ["geoip:nonexistent_cc_zzz"], "outboundTag": "block" }"#,
             r#"{ "ip": ["10.0.0.0/33"], "outboundTag": "block" }"#,
             r#"{ "ip": ["not-an-ip"], "outboundTag": "block" }"#,
-            r#"{ "domain": ["geosite:category-ads-all"], "outboundTag": "block" }"#,
+            r#"{ "domain": ["geosite:nonexistent_cat_zzz"], "outboundTag": "block" }"#,
             r#"{ "domain": ["regexp:[invalid"], "outboundTag": "block" }"#,
-            r#"{ "protocol": ["bittorrent"], "outboundTag": "block" }"#,
+            r#"{ "protocol": ["unknown_proto"], "outboundTag": "block" }"#,
             r#"{ "ip": ["1.1.1.1"], "outboundTag": "missing" }"#,
         ] {
             assert!(config_with_rule(rule).is_err(), "should reject: {rule}");

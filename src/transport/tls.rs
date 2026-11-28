@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, SupportedProtocolVersion};
 use tokio_rustls::TlsAcceptor;
 
@@ -15,21 +18,48 @@ pub fn ensure_crypto_provider() {
 }
 
 /// Builds a `tokio_rustls::TlsAcceptor` from Xray-compatible `tlsSettings`.
+/// Supports single-certificate configs as well as multi-certificate SNI selection (exact & wildcard).
 pub fn build_tls_acceptor(settings: &TlsSettings) -> Result<TlsAcceptor> {
     ensure_crypto_provider();
 
-    let cert_cfg = select_certificate(settings)?;
-    let (certs, key) = load_cert_and_key(cert_cfg)?;
+    if settings.certificates.is_empty() {
+        bail!("tlsSettings.certificates must contain at least one certificate");
+    }
 
     let versions = resolve_protocol_versions(
         settings.min_version.as_deref(),
         settings.max_version.as_deref(),
     )?;
 
-    let mut server_config = ServerConfig::builder_with_protocol_versions(&versions)
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .context("failed to initialize rustls ServerConfig with certificate/key")?;
+    let encipherment_cfgs: Vec<&TlsCertificateConfig> = settings
+        .certificates
+        .iter()
+        .filter(|c| {
+            c.usage
+                .as_deref()
+                .map(|u| u.eq_ignore_ascii_case("encipherment"))
+                .unwrap_or(true)
+        })
+        .collect();
+
+    let selected_list = if encipherment_cfgs.is_empty() {
+        vec![&settings.certificates[0]]
+    } else {
+        encipherment_cfgs
+    };
+
+    let mut server_config = if selected_list.len() == 1 {
+        let (certs, key) = load_cert_and_key(selected_list[0])?;
+        ServerConfig::builder_with_protocol_versions(&versions)
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .context("failed to initialize rustls ServerConfig with certificate/key")?
+    } else {
+        let resolver = build_sni_resolver(&selected_list)?;
+        ServerConfig::builder_with_protocol_versions(&versions)
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver))
+    };
 
     if !settings.alpn.is_empty() {
         server_config.alpn_protocols = settings
@@ -39,34 +69,126 @@ pub fn build_tls_acceptor(settings: &TlsSettings) -> Result<TlsAcceptor> {
             .collect();
     }
 
-    if settings.certificates.len() > 1 {
-        tracing::warn!(
-            count = settings.certificates.len(),
-            "multiple TLS certificates configured; currently using the primary encipherment certificate"
-        );
-    }
-
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
-fn select_certificate(settings: &TlsSettings) -> Result<&TlsCertificateConfig> {
-    if settings.certificates.is_empty() {
-        bail!("tlsSettings.certificates must contain at least one certificate");
+#[derive(Debug)]
+struct MultiCertSniResolver {
+    exact: HashMap<String, Arc<CertifiedKey>>,
+    wildcards: Vec<(String, Arc<CertifiedKey>)>,
+    default: Arc<CertifiedKey>,
+}
+
+impl ResolvesServerCert for MultiCertSniResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let Some(sni) = client_hello.server_name() {
+            let lower = sni.to_ascii_lowercase();
+            if let Some(ck) = self.exact.get(&lower) {
+                return Some(Arc::clone(ck));
+            }
+            for (suffix, ck) in &self.wildcards {
+                if let Some(prefix) = lower.strip_suffix(suffix) {
+                    if !prefix.is_empty() && !prefix.contains('.') {
+                        return Some(Arc::clone(ck));
+                    }
+                }
+            }
+        }
+        Some(Arc::clone(&self.default))
+    }
+}
+
+fn build_sni_resolver(cfgs: &[&TlsCertificateConfig]) -> Result<MultiCertSniResolver> {
+    let mut exact = HashMap::new();
+    let mut wildcards = Vec::new();
+    let mut default: Option<Arc<CertifiedKey>> = None;
+
+    for cfg in cfgs {
+        let (certs, key) = load_cert_and_key(cfg)?;
+        let leaf_der = certs[0].as_ref().to_vec();
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+            .map_err(|_| anyhow!("unsupported TLS private key type"))?;
+        let ck = Arc::new(CertifiedKey::new(certs, signing_key));
+        if default.is_none() {
+            default = Some(Arc::clone(&ck));
+        }
+        for name in extract_dns_names_from_x509_der(&leaf_der) {
+            let lower = name.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix('*') {
+                wildcards.push((rest.to_string(), Arc::clone(&ck)));
+            } else {
+                exact.insert(lower, Arc::clone(&ck));
+            }
+        }
     }
 
-    // Prefer a certificate whose usage is "encipherment" (or unspecified, which defaults to encipherment in Xray)
-    let selected = settings
-        .certificates
-        .iter()
-        .find(|c| {
-            c.usage
-                .as_deref()
-                .map(|u| u.eq_ignore_ascii_case("encipherment"))
-                .unwrap_or(true)
-        })
-        .unwrap_or(&settings.certificates[0]);
+    Ok(MultiCertSniResolver {
+        exact,
+        wildcards,
+        default: default.ok_or_else(|| anyhow!("no valid TLS certificates loaded"))?,
+    })
+}
 
-    Ok(selected)
+/// Scans an X.509 leaf DER certificate for DNS SAN entries (`2.5.29.17` -> `dNSName` tag `0x82`)
+/// without requiring an external X.509 parser crate.
+pub fn extract_dns_names_from_x509_der(der: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    // OID 2.5.29.17 (subjectAltName) encoded in DER: 06 03 55 1d 11
+    let san_oid: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
+    if let Some(idx) = der.windows(san_oid.len()).position(|w| w == san_oid) {
+        let mut pos = idx + san_oid.len();
+        // Optional BOOLEAN critical flag (0x01 0x01 0xff)
+        if pos + 3 <= der.len() && der[pos] == 0x01 && der[pos + 1] == 0x01 {
+            pos += 3;
+        }
+        // OCTET STRING wrapping GeneralNames SEQUENCE
+        if let Some((octet_content, _)) = read_der_tlv(der, pos, 0x04) {
+            if let Some((seq_content, _)) = read_der_tlv(octet_content, 0, 0x30) {
+                let mut sp = 0;
+                while sp < seq_content.len() {
+                    let tag = seq_content[sp];
+                    if let Some((val, next)) = read_der_tlv(seq_content, sp, tag) {
+                        if tag == 0x82 {
+                            // dNSName [2] IMPLICIT IA5String
+                            if let Ok(s) = std::str::from_utf8(val) {
+                                names.push(s.to_string());
+                            }
+                        }
+                        sp = next;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+fn read_der_tlv(buf: &[u8], pos: usize, expected_tag: u8) -> Option<(&[u8], usize)> {
+    if pos + 2 > buf.len() || buf[pos] != expected_tag {
+        return None;
+    }
+    let first = buf[pos + 1];
+    let (len, hdr_len) = if first & 0x80 == 0 {
+        (first as usize, 2)
+    } else {
+        let nbytes = (first & 0x7f) as usize;
+        if nbytes == 0 || nbytes > 4 || pos + 2 + nbytes > buf.len() {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..nbytes {
+            len = (len << 8) | (buf[pos + 2 + i] as usize);
+        }
+        (len, 2 + nbytes)
+    };
+    let start = pos + hdr_len;
+    let end = start.checked_add(len)?;
+    if end > buf.len() {
+        return None;
+    }
+    Some((&buf[start..end], end))
 }
 
 fn load_cert_and_key(
