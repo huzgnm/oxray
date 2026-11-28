@@ -1,0 +1,205 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use anyhow::{anyhow, bail, Context, Result};
+use tokio::net::{TcpStream, UdpSocket};
+
+use crate::config::{FreedomSettings, OutboundConfig};
+use crate::net::addr::{Address, Destination};
+
+#[derive(Debug, Clone)]
+pub enum Outbound {
+    Freedom(FreedomOutbound),
+    Blackhole { tag: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct FreedomOutbound {
+    pub tag: String,
+    pub domain_strategy: DomainStrategy,
+    pub redirect: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainStrategy {
+    AsIs,
+    UseIp,
+    UseIpV4,
+    UseIpV6,
+}
+
+impl Outbound {
+    pub fn from_config(cfg: &OutboundConfig, idx: usize) -> Result<Self> {
+        let tag = cfg
+            .tag
+            .clone()
+            .unwrap_or_else(|| format!("outbound[{idx}]"));
+        match cfg.protocol.to_ascii_lowercase().as_str() {
+            "freedom" => {
+                let settings: FreedomSettings = if cfg.settings.is_null() {
+                    FreedomSettings::default()
+                } else {
+                    serde_json::from_value(cfg.settings.clone())
+                        .with_context(|| format!("{tag}: invalid freedom settings"))?
+                };
+                let strategy = match settings
+                    .domain_strategy
+                    .as_deref()
+                    .unwrap_or("AsIs")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "useip" => DomainStrategy::UseIp,
+                    "useipv4" => DomainStrategy::UseIpV4,
+                    "useipv6" => DomainStrategy::UseIpV6,
+                    _ => DomainStrategy::AsIs,
+                };
+                Ok(Outbound::Freedom(FreedomOutbound {
+                    tag,
+                    domain_strategy: strategy,
+                    redirect: settings.redirect,
+                }))
+            }
+            "blackhole" => Ok(Outbound::Blackhole { tag }),
+            other => bail!("{tag}: unsupported outbound protocol '{other}'"),
+        }
+    }
+
+    pub fn tag(&self) -> &str {
+        match self {
+            Outbound::Freedom(f) => &f.tag,
+            Outbound::Blackhole { tag } => tag,
+        }
+    }
+
+    pub async fn dial_tcp(&self, dest: &Destination) -> Result<TcpStream> {
+        match self {
+            Outbound::Blackhole { tag } => {
+                bail!("connection to {dest} blocked by blackhole outbound '{tag}'")
+            }
+            Outbound::Freedom(f) => f.dial_tcp(dest).await,
+        }
+    }
+
+    pub async fn dial_udp(&self, dest: &Destination) -> Result<(UdpSocket, SocketAddr)> {
+        match self {
+            Outbound::Blackhole { tag } => {
+                bail!("UDP session to {dest} blocked by blackhole outbound '{tag}'")
+            }
+            Outbound::Freedom(f) => f.dial_udp(dest).await,
+        }
+    }
+}
+
+impl FreedomOutbound {
+    pub async fn resolve(&self, dest: &Destination) -> Result<Vec<SocketAddr>> {
+        if let Some(redirect) = &self.redirect {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host(redirect)
+                .await
+                .with_context(|| format!("failed to resolve freedom redirect '{redirect}'"))?
+                .collect();
+            return Ok(addrs);
+        }
+
+        if let Some(sa) = dest.as_socket_addr() {
+            return Ok(vec![sa]);
+        }
+
+        let target = dest.to_connect_string();
+        let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(&target)
+            .await
+            .with_context(|| format!("DNS resolution failed for '{target}'"))?
+            .collect();
+
+        match self.domain_strategy {
+            DomainStrategy::UseIpV4 => addrs.retain(|a| a.is_ipv4()),
+            DomainStrategy::UseIpV6 => addrs.retain(|a| a.is_ipv6()),
+            DomainStrategy::AsIs | DomainStrategy::UseIp => {}
+        }
+
+        if addrs.is_empty() {
+            return Err(anyhow!(
+                "no matching IP addresses resolved for '{target}' with strategy {:?}",
+                self.domain_strategy
+            ));
+        }
+        Ok(addrs)
+    }
+
+    pub async fn dial_tcp(&self, dest: &Destination) -> Result<TcpStream> {
+        let addrs = self.resolve(dest).await?;
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect(addr).await {
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(anyhow!(
+            "failed to connect TCP to {dest}: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no addresses".into())
+        ))
+    }
+
+    pub async fn dial_udp(&self, dest: &Destination) -> Result<(UdpSocket, SocketAddr)> {
+        let addrs = self.resolve(dest).await?;
+        let target = addrs[0];
+        let bind_addr = match target.ip() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        let socket = UdpSocket::bind(bind_addr)
+            .await
+            .with_context(|| format!("failed to bind UDP socket on {bind_addr}"))?;
+        socket
+            .connect(target)
+            .await
+            .with_context(|| format!("failed to connect UDP socket to {target}"))?;
+        Ok((socket, target))
+    }
+}
+
+/// Helper to check whether a Destination matches a CIDR or single IP rule.
+pub fn address_matches_ip_rule(address: &Address, rule: &str) -> bool {
+    let ip = match address {
+        Address::Ipv4(v4) => IpAddr::V4(*v4),
+        Address::Ipv6(v6) => IpAddr::V6(*v6),
+        Address::Domain(_) => return false,
+    };
+
+    if let Some((net_str, prefix_str)) = rule.split_once('/') {
+        let Ok(net_ip) = net_str.trim().parse::<IpAddr>() else {
+            return false;
+        };
+        let Ok(prefix) = prefix_str.trim().parse::<u8>() else {
+            return false;
+        };
+        match (ip, net_ip) {
+            (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - prefix)
+                };
+                (u32::from(a) & mask) == (u32::from(b) & mask)
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    !0u128 << (128 - prefix)
+                };
+                (u128::from(a) & mask) == (u128::from(b) & mask)
+            }
+            _ => false,
+        }
+    } else if let Ok(exact_ip) = rule.trim().parse::<IpAddr>() {
+        ip == exact_ip
+    } else {
+        false
+    }
+}

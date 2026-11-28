@@ -7,12 +7,12 @@ Designed for low memory overhead, zero GC pauses, and drop-in compatibility with
 ## Roadmap
 
 ### Phase 1 — Core Server Node (MVP)
-- [ ] Xray-compatible `config.json` parser (including JSON comments `//` & `/* */`)
-- [ ] CLI compatible with Xray (`oxray run -c config.json`, `oxray test -c config.json`, `oxray uuid`, `oxray version`)
-- [ ] **VLESS** inbound protocol (v0, UUID auth, TCP & UDP relay, Fallbacks)
-- [ ] **TCP + TLS** transport powered by `tokio` and `rustls` (SNI multi-cert, ALPN, TLS version bounds)
-- [ ] **Freedom** & **Blackhole** outbounds
-- [ ] End-to-end integration test suite (TCP, UDP, TLS, fallback)
+- [x] Xray-compatible `config.json` parser (including JSON comments `//`, `/* */`, `#`)
+- [x] CLI compatible with Xray (`oxray run -c config.json`, `oxray test -c config.json`, `oxray uuid`, `oxray version`)
+- [x] **VLESS** inbound protocol (v0, UUID auth, TCP & UDP relay, Fallbacks with PROXY protocol v1)
+- [x] **TCP + TLS** transport powered by `tokio` and `rustls` (file & inline PEM certs, ALPN, TLS 1.2/1.3 bounds)
+- [x] **Freedom** & **Blackhole** outbounds + basic IP/CIDR/domain/port/network routing
+- [x] End-to-end integration test suite (TCP, UDP, TLS, fallback, blackhole routing)
 
 ### Phase 2 — Anti-Censorship & Transports
 - [ ] **REALITY** security layer
@@ -26,14 +26,15 @@ Designed for low memory overhead, zero GC pauses, and drop-in compatibility with
 
 ## Quick Start
 
-> **Status:** Early development — initial scaffolding in progress.
-
 ```bash
 # Build release binary
 cargo build --release
 
-# Validate config
-./target/release/oxray test -c config.json
+# Generate a UUID for VLESS client configuration
+./target/release/oxray uuid
+
+# Validate an Xray-compatible config file
+./target/release/oxray test -c config.example.json
 
 # Run server node
 ./target/release/oxray run -c config.json

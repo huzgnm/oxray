@@ -1,0 +1,316 @@
+pub mod jsonc;
+
+use std::fs;
+use std::net::IpAddr;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XrayConfig {
+    pub log: Option<LogConfig>,
+    #[serde(default)]
+    pub inbounds: Vec<InboundConfig>,
+    #[serde(default)]
+    pub outbounds: Vec<OutboundConfig>,
+    pub routing: Option<RoutingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogConfig {
+    pub loglevel: Option<String>,
+    pub access: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboundConfig {
+    pub tag: Option<String>,
+    pub listen: Option<String>,
+    pub port: PortSpec,
+    pub protocol: String,
+    #[serde(default)]
+    pub settings: serde_json::Value,
+    pub stream_settings: Option<StreamSettings>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum PortSpec {
+    Number(u16),
+    String(String),
+}
+
+impl PortSpec {
+    pub fn as_u16(&self) -> Result<u16> {
+        match self {
+            PortSpec::Number(p) => Ok(*p),
+            PortSpec::String(s) => s
+                .trim()
+                .parse::<u16>()
+                .with_context(|| format!("invalid port value '{s}' (single port expected)")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VlessInboundSettings {
+    #[serde(default)]
+    pub clients: Vec<VlessClientConfig>,
+    pub decryption: Option<String>,
+    #[serde(default)]
+    pub fallbacks: Vec<VlessFallbackConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VlessClientConfig {
+    pub id: String,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub level: u32,
+    #[serde(default)]
+    pub flow: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VlessFallbackConfig {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub alpn: String,
+    #[serde(default)]
+    pub path: String,
+    pub dest: FallbackDest,
+    #[serde(default)]
+    pub xver: u8,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum FallbackDest {
+    Port(u16),
+    Address(String),
+}
+
+impl FallbackDest {
+    pub fn to_socket_target(&self) -> String {
+        match self {
+            FallbackDest::Port(p) => format!("127.0.0.1:{p}"),
+            FallbackDest::Address(s) => {
+                if s.parse::<u16>().is_ok() {
+                    format!("127.0.0.1:{s}")
+                } else {
+                    s.clone()
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamSettings {
+    pub network: Option<String>,
+    pub security: Option<String>,
+    pub tls_settings: Option<TlsSettings>,
+    pub sockopt: Option<SockoptConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TlsSettings {
+    pub server_name: Option<String>,
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    pub min_version: Option<String>,
+    pub max_version: Option<String>,
+    #[serde(default)]
+    pub certificates: Vec<TlsCertificateConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TlsCertificateConfig {
+    pub certificate_file: Option<String>,
+    pub key_file: Option<String>,
+    pub certificate: Option<Vec<String>>,
+    pub key: Option<Vec<String>>,
+    pub usage: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SockoptConfig {
+    pub tcp_no_delay: Option<bool>,
+    pub tcp_keep_alive_interval: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboundConfig {
+    pub tag: Option<String>,
+    pub protocol: String,
+    #[serde(default)]
+    pub settings: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FreedomSettings {
+    pub domain_strategy: Option<String>,
+    pub redirect: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingConfig {
+    pub domain_strategy: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<RoutingRule>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingRule {
+    #[serde(rename = "type")]
+    pub rule_type: Option<String>,
+    #[serde(default)]
+    pub inbound_tag: Vec<String>,
+    #[serde(default)]
+    pub domain: Vec<String>,
+    #[serde(default)]
+    pub ip: Vec<String>,
+    pub port: Option<PortRuleSpec>,
+    pub network: Option<String>,
+    pub outbound_tag: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum PortRuleSpec {
+    Number(u16),
+    String(String),
+}
+
+impl XrayConfig {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let raw = fs::read_to_string(path.as_ref())
+            .with_context(|| format!("unable to read {}", path.as_ref().display()))?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let stripped = jsonc::strip_json_comments(raw);
+        let mut cfg: XrayConfig =
+            serde_json::from_str(&stripped).context("failed to parse Xray JSON config")?;
+
+        if cfg.outbounds.is_empty() {
+            cfg.outbounds.push(OutboundConfig {
+                tag: Some("direct".to_string()),
+                protocol: "freedom".to_string(),
+                settings: serde_json::Value::Null,
+            });
+        }
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.inbounds.is_empty() {
+            bail!("config must define at least one inbound");
+        }
+
+        for (idx, inbound) in self.inbounds.iter().enumerate() {
+            let tag = inbound
+                .tag
+                .clone()
+                .unwrap_or_else(|| format!("inbound[{idx}]"));
+            let _port = inbound
+                .port
+                .as_u16()
+                .with_context(|| format!("{tag}: invalid port"))?;
+
+            if let Some(listen) = &inbound.listen {
+                listen
+                    .parse::<IpAddr>()
+                    .with_context(|| format!("{tag}: invalid listen IP '{listen}'"))?;
+            }
+
+            let proto = inbound.protocol.to_ascii_lowercase();
+            match proto.as_str() {
+                "vless" => {
+                    let settings: VlessInboundSettings =
+                        serde_json::from_value(inbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid vless settings"))?;
+                    if let Some(dec) = &settings.decryption {
+                        if !dec.eq_ignore_ascii_case("none") && !dec.is_empty() {
+                            bail!("{tag}: unsupported VLESS decryption '{dec}', expected 'none'");
+                        }
+                    }
+                    if settings.clients.is_empty() {
+                        bail!("{tag}: vless inbound must have at least one client");
+                    }
+                    for c in &settings.clients {
+                        Uuid::parse_str(&c.id)
+                            .with_context(|| format!("{tag}: invalid client UUID '{}'", c.id))?;
+                    }
+                }
+                other => bail!(
+                    "{tag}: unsupported inbound protocol '{other}' (currently supported: vless)"
+                ),
+            }
+
+            if let Some(stream) = &inbound.stream_settings {
+                let net = stream
+                    .network
+                    .as_deref()
+                    .unwrap_or("tcp")
+                    .to_ascii_lowercase();
+                if net != "tcp" && net != "raw" {
+                    bail!(
+                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw)"
+                    );
+                }
+                let sec = stream
+                    .security
+                    .as_deref()
+                    .unwrap_or("none")
+                    .to_ascii_lowercase();
+                match sec.as_str() {
+                    "none" | "" => {}
+                    "tls" => {
+                        let tls = stream.tls_settings.as_ref().with_context(|| {
+                            format!("{tag}: security is 'tls' but tlsSettings is missing")
+                        })?;
+                        if tls.certificates.is_empty() {
+                            bail!("{tag}: tlsSettings.certificates must not be empty");
+                        }
+                    }
+                    other => bail!(
+                        "{tag}: unsupported security '{other}' (currently supported: none, tls)"
+                    ),
+                }
+            }
+        }
+
+        for (idx, outbound) in self.outbounds.iter().enumerate() {
+            let tag = outbound
+                .tag
+                .clone()
+                .unwrap_or_else(|| format!("outbound[{idx}]"));
+            let proto = outbound.protocol.to_ascii_lowercase();
+            if proto != "freedom" && proto != "blackhole" {
+                bail!("{tag}: unsupported outbound protocol '{proto}' (currently supported: freedom, blackhole)");
+            }
+        }
+
+        Ok(())
+    }
+}
