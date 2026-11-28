@@ -1,3 +1,4 @@
+pub mod observatory;
 pub mod proxy;
 pub mod wireguard;
 
@@ -10,11 +11,15 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use crate::config::{
-    FreedomSettings, HttpOutboundSettings, OutboundConfig, SockoptConfig, SocksOutboundSettings,
-    VlessOutboundSettings, WireGuardOutboundSettings,
+    FreedomSettings, HttpOutboundSettings, OutboundConfig, ShadowsocksOutboundSettings,
+    SockoptConfig, SocksOutboundSettings, TrojanOutboundSettings, VlessOutboundSettings,
+    VmessOutboundSettings, WireGuardOutboundSettings,
 };
 use crate::net::addr::{Address, Destination};
-use crate::outbound::proxy::{HttpOutbound, OutboundStream, SocksOutbound, VlessOutbound};
+use crate::outbound::proxy::{
+    HttpOutbound, OutboundStream, ShadowsocksOutbound, SocksOutbound, TrojanOutbound,
+    VlessOutbound, VmessOutbound,
+};
 use crate::outbound::wireguard::{WgUdpSocket, WireGuardOutbound};
 
 /// Applies `sockopt` (`tcpNoDelay`, `tcpKeepAliveIdle`, `tcpKeepAliveInterval`) to a connected `TcpStream`.
@@ -72,6 +77,9 @@ pub enum Outbound {
     Socks(SocksOutbound),
     Http(HttpOutbound),
     Vless(VlessOutbound),
+    Trojan(TrojanOutbound),
+    Shadowsocks(ShadowsocksOutbound),
+    Vmess(VmessOutbound),
     WireGuard(WireGuardOutbound),
 }
 
@@ -161,6 +169,32 @@ impl Outbound {
                     cfg.stream_settings.as_ref(),
                 )?))
             }
+            "trojan" => {
+                let settings: TrojanOutboundSettings = serde_json::from_value(cfg.settings.clone())
+                    .with_context(|| format!("{tag}: invalid trojan outbound settings"))?;
+                Ok(Outbound::Trojan(TrojanOutbound::from_config(
+                    tag,
+                    settings,
+                    cfg.stream_settings.as_ref(),
+                )?))
+            }
+            "shadowsocks" => {
+                let settings: ShadowsocksOutboundSettings =
+                    serde_json::from_value(cfg.settings.clone())
+                        .with_context(|| format!("{tag}: invalid shadowsocks outbound settings"))?;
+                Ok(Outbound::Shadowsocks(ShadowsocksOutbound::from_config(
+                    tag, settings,
+                )?))
+            }
+            "vmess" => {
+                let settings: VmessOutboundSettings = serde_json::from_value(cfg.settings.clone())
+                    .with_context(|| format!("{tag}: invalid vmess outbound settings"))?;
+                Ok(Outbound::Vmess(VmessOutbound::from_config(
+                    tag,
+                    settings,
+                    cfg.stream_settings.as_ref(),
+                )?))
+            }
             "wireguard" => {
                 let settings: WireGuardOutboundSettings =
                     serde_json::from_value(cfg.settings.clone())
@@ -180,6 +214,9 @@ impl Outbound {
             Outbound::Socks(s) => &s.tag,
             Outbound::Http(h) => &h.tag,
             Outbound::Vless(v) => &v.tag,
+            Outbound::Trojan(t) => &t.tag,
+            Outbound::Shadowsocks(s) => &s.tag,
+            Outbound::Vmess(v) => &v.tag,
             Outbound::WireGuard(w) => &w.tag,
         }
     }
@@ -193,6 +230,9 @@ impl Outbound {
             Outbound::Socks(s) => s.dial_tcp(dest).await,
             Outbound::Http(h) => h.dial_tcp(dest).await,
             Outbound::Vless(v) => v.dial_tcp(dest).await,
+            Outbound::Trojan(t) => t.dial_tcp(dest).await,
+            Outbound::Shadowsocks(s) => s.dial_tcp(dest).await,
+            Outbound::Vmess(v) => v.dial_tcp(dest).await,
             Outbound::WireGuard(w) => Ok(OutboundStream::WireGuard(w.dial_tcp(dest).await?)),
         }
     }
@@ -222,6 +262,24 @@ impl Outbound {
             Outbound::Vless(v) => {
                 bail!(
                     "UDP relay over VLESS outbound '{}' is not supported yet",
+                    v.tag
+                )
+            }
+            Outbound::Trojan(t) => {
+                bail!(
+                    "UDP relay over Trojan outbound '{}' is not supported yet",
+                    t.tag
+                )
+            }
+            Outbound::Shadowsocks(s) => {
+                bail!(
+                    "UDP relay over Shadowsocks outbound '{}' is not supported yet",
+                    s.tag
+                )
+            }
+            Outbound::Vmess(v) => {
+                bail!(
+                    "UDP relay over VMess outbound '{}' is not supported yet",
                     v.tag
                 )
             }

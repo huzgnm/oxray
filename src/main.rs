@@ -182,7 +182,7 @@ async fn run_server(config_path: PathBuf) -> Result<()> {
         "starting oxray server node"
     );
 
-    let server = Server::build(cfg).await?;
+    let server = Server::build_with_path(cfg, Some(config_path)).await?;
     server.run().await
 }
 

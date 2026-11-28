@@ -4,13 +4,14 @@ pub mod matcher;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use rand::Rng;
 
 use crate::config::{BalancerConfig, OutboundConfig, PortRuleSpec, RoutingConfig, RoutingRule};
 use crate::net::addr::{Address, Destination, Network};
+use crate::outbound::observatory::ObservatoryState;
 use crate::outbound::Outbound;
 use crate::router::geodata::{
     load_geoip_cidrs, load_geosite_domains, resolve_asset_path, GeoSiteDomain,
@@ -28,6 +29,7 @@ pub enum RoutingDomainStrategy {
 enum BalancerStrategy {
     Random,
     RoundRobin,
+    LeastPing,
 }
 
 #[derive(Debug)]
@@ -52,9 +54,8 @@ impl CompiledBalancer {
             .map(|s| s.strategy_type.to_ascii_lowercase())
             .as_deref()
         {
-            Some("roundrobin") | Some("leastload") | Some("leastping") => {
-                BalancerStrategy::RoundRobin
-            }
+            Some("roundrobin") => BalancerStrategy::RoundRobin,
+            Some("leastping") | Some("leastload") => BalancerStrategy::LeastPing,
             _ => BalancerStrategy::Random,
         };
         Self {
@@ -65,24 +66,85 @@ impl CompiledBalancer {
         }
     }
 
-    fn pick(&self) -> Option<&str> {
+    fn pick(&self, observatory: &ObservatoryState) -> Option<&str> {
         if self.candidates.is_empty() {
             return self.fallback.as_deref();
         }
-        let idx = match self.strategy {
-            BalancerStrategy::Random => rand::thread_rng().gen_range(0..self.candidates.len()),
-            BalancerStrategy::RoundRobin => {
-                self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.candidates.len()
+
+        // Filter candidates to alive ones (never-probed candidates are considered alive).
+        let alive: Vec<&str> = self
+            .candidates
+            .iter()
+            .filter(|tag| observatory.get(tag).is_none_or(|h| h.alive))
+            .map(|s| s.as_str())
+            .collect();
+
+        if alive.is_empty() {
+            // All candidates probed dead: auto-failover to fallbackTag if configured.
+            return self
+                .fallback
+                .as_deref()
+                .or_else(|| self.candidates.first().map(|s| s.as_str()));
+        }
+
+        match self.strategy {
+            BalancerStrategy::Random => {
+                let idx = rand::thread_rng().gen_range(0..alive.len());
+                Some(alive[idx])
             }
-        };
-        Some(&self.candidates[idx])
+            BalancerStrategy::RoundRobin => {
+                let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % alive.len();
+                Some(alive[idx])
+            }
+            BalancerStrategy::LeastPing => {
+                let mut best_tag = alive[0];
+                let mut best_rtt = u64::MAX;
+                for &tag in &alive {
+                    let score = observatory
+                        .get(tag)
+                        .map(|h| h.rtt_ms)
+                        .unwrap_or(u64::MAX / 2);
+                    if score < best_rtt {
+                        best_rtt = score;
+                        best_tag = tag;
+                    }
+                }
+                Some(best_tag)
+            }
+        }
+    }
+}
+
+/// Hot-swappable `Router` wrapper enabling zero-downtime config/rule/outbound reloads.
+#[derive(Debug, Clone)]
+pub struct HotRouter {
+    inner: Arc<RwLock<Arc<Router>>>,
+}
+
+impl HotRouter {
+    pub fn new(router: Arc<Router>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(router)),
+        }
+    }
+
+    pub fn current(&self) -> Arc<Router> {
+        self.inner.read().expect("HotRouter lock poisoned").clone()
+    }
+
+    pub fn swap(&self, next: Arc<Router>) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = next;
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct Router {
     outbounds: HashMap<String, Arc<Outbound>>,
+    ordered_outbounds: Vec<Arc<Outbound>>,
     balancers: HashMap<String, CompiledBalancer>,
+    observatory: Arc<ObservatoryState>,
     default_outbound: Arc<Outbound>,
     rules: Vec<CompiledRule>,
     domain_strategy: RoutingDomainStrategy,
@@ -199,12 +261,21 @@ impl Router {
         outbound_cfgs: &[OutboundConfig],
         routing: Option<&RoutingConfig>,
     ) -> Result<Self> {
+        Self::build_with_observatory(outbound_cfgs, routing, Arc::new(ObservatoryState::new()))
+    }
+
+    pub fn build_with_observatory(
+        outbound_cfgs: &[OutboundConfig],
+        routing: Option<&RoutingConfig>,
+        observatory: Arc<ObservatoryState>,
+    ) -> Result<Self> {
         if outbound_cfgs.is_empty() {
             bail!("at least one outbound is required");
         }
 
         let mut outbounds = HashMap::new();
         let mut ordered_tags = Vec::with_capacity(outbound_cfgs.len());
+        let mut ordered_outbounds = Vec::with_capacity(outbound_cfgs.len());
         let mut default_outbound: Option<Arc<Outbound>> = None;
 
         for (idx, cfg) in outbound_cfgs.iter().enumerate() {
@@ -213,6 +284,7 @@ impl Router {
                 default_outbound = Some(Arc::clone(&ob));
             }
             ordered_tags.push(ob.tag().to_string());
+            ordered_outbounds.push(Arc::clone(&ob));
             outbounds.insert(ob.tag().to_string(), ob);
         }
 
@@ -251,7 +323,9 @@ impl Router {
 
         Ok(Self {
             outbounds,
+            ordered_outbounds,
             balancers,
+            observatory,
             default_outbound: default_outbound
                 .ok_or_else(|| anyhow!("missing default outbound"))?,
             rules,
@@ -259,12 +333,20 @@ impl Router {
         })
     }
 
+    pub fn outbounds_list(&self) -> &[Arc<Outbound>] {
+        &self.ordered_outbounds
+    }
+
+    pub fn observatory(&self) -> &Arc<ObservatoryState> {
+        &self.observatory
+    }
+
     fn resolve_target(&self, target: &RuleTarget) -> Option<Arc<Outbound>> {
         match target {
             RuleTarget::Outbound(tag) => self.outbounds.get(tag).cloned(),
             RuleTarget::Balancer(btag) => {
                 let bal = self.balancers.get(btag)?;
-                let chosen = bal.pick()?;
+                let chosen = bal.pick(&self.observatory)?;
                 self.outbounds.get(chosen).cloned()
             }
         }

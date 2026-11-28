@@ -1219,3 +1219,147 @@ pub async fn read_ss2022_server_response<R: AsyncRead + Unpin>(
         .map_err(|_| anyhow!("server initial payload auth failed"))?;
     Ok(pt.to_vec())
 }
+
+/// Bridges a connected TCP stream into a bidirectional `DuplexStream` speaking client-side
+/// Shadowsocks 2022 (single-user or multi-user EIH if `server_psk` is `Some`).
+pub async fn spawn_ss2022_client_bridge<S>(
+    mut transport: S,
+    cipher: Ss2022Cipher,
+    server_psk: Option<Vec<u8>>,
+    user_psk: Vec<u8>,
+    dest: &Destination,
+) -> Result<tokio::io::DuplexStream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (hdr_wire, client_salt, write_key, mut write_nonce) = match server_psk {
+        Some(ref spsk) => encode_ss2022_eih_client_handshake(cipher, spsk, &user_psk, dest, &[])?,
+        None => encode_ss2022_client_handshake(cipher, &user_psk, dest, &[])?,
+    };
+    transport.write_all(&hdr_wire).await?;
+    transport.flush().await?;
+
+    let (app_stream, bridge_stream) = tokio::io::duplex(65536);
+
+    tokio::spawn(async move {
+        let (mut trans_r, mut trans_w) = tokio::io::split(transport);
+        let (mut bridge_r, mut bridge_w) = tokio::io::split(bridge_stream);
+
+        let uplink = async move {
+            let mut plain = vec![0u8; SS2022_MAX_CHUNK_LEN];
+            while let Ok(n) = bridge_r.read(&mut plain).await {
+                if n == 0 {
+                    let _ = trans_w.shutdown().await;
+                    break;
+                }
+                let mut len_buf = Vec::with_capacity(2 + SS2022_TAG_LEN);
+                len_buf.extend_from_slice(&(n as u16).to_be_bytes());
+                if write_key
+                    .seal_in_place_append_tag(
+                        make_le_nonce(write_nonce),
+                        Aad::empty(),
+                        &mut len_buf,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                write_nonce += 1;
+
+                let mut payload = Vec::with_capacity(n + SS2022_TAG_LEN);
+                payload.extend_from_slice(&plain[..n]);
+                if write_key
+                    .seal_in_place_append_tag(
+                        make_le_nonce(write_nonce),
+                        Aad::empty(),
+                        &mut payload,
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+                write_nonce += 1;
+
+                if trans_w.write_all(&len_buf).await.is_err()
+                    || trans_w.write_all(&payload).await.is_err()
+                    || trans_w.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        };
+
+        let downlink = async move {
+            let key_len = cipher.key_len();
+            let mut server_salt = vec![0u8; key_len];
+            if trans_r.read_exact(&mut server_salt).await.is_err() {
+                return;
+            }
+            let read_key = derive_ss2022_subkey(cipher, &user_psk, &server_salt);
+            let mut read_nonce = 0u64;
+
+            let mut hdr = vec![0u8; 1 + 8 + key_len + 2 + SS2022_TAG_LEN];
+            if trans_r.read_exact(&mut hdr).await.is_err() {
+                return;
+            }
+            let Ok(hdr_pt) =
+                read_key.open_in_place(make_le_nonce(read_nonce), Aad::empty(), &mut hdr)
+            else {
+                return;
+            };
+            read_nonce += 1;
+            if hdr_pt[0] != SS2022_TYPE_SERVER || &hdr_pt[9..9 + key_len] != client_salt.as_slice()
+            {
+                return;
+            }
+            let init_len = u16::from_be_bytes([hdr_pt[9 + key_len], hdr_pt[10 + key_len]]) as usize;
+            let mut init_ct = vec![0u8; init_len + SS2022_TAG_LEN];
+            if trans_r.read_exact(&mut init_ct).await.is_err() {
+                return;
+            }
+            let Ok(init_pt) =
+                read_key.open_in_place(make_le_nonce(read_nonce), Aad::empty(), &mut init_ct)
+            else {
+                return;
+            };
+            read_nonce += 1;
+            if !init_pt.is_empty()
+                && (bridge_w.write_all(init_pt).await.is_err() || bridge_w.flush().await.is_err())
+            {
+                return;
+            }
+
+            let mut len_ct = [0u8; 2 + SS2022_TAG_LEN];
+            let mut chunk_ct = vec![0u8; SS2022_MAX_CHUNK_LEN + SS2022_TAG_LEN];
+            while trans_r.read_exact(&mut len_ct).await.is_ok() {
+                let Ok(len_pt) =
+                    read_key.open_in_place(make_le_nonce(read_nonce), Aad::empty(), &mut len_ct)
+                else {
+                    break;
+                };
+                read_nonce += 1;
+                let chunk_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+                if chunk_len > SS2022_MAX_CHUNK_LEN {
+                    break;
+                }
+                let slice = &mut chunk_ct[..chunk_len + SS2022_TAG_LEN];
+                if trans_r.read_exact(slice).await.is_err() {
+                    break;
+                }
+                let Ok(pt) = read_key.open_in_place(make_le_nonce(read_nonce), Aad::empty(), slice)
+                else {
+                    break;
+                };
+                read_nonce += 1;
+                if bridge_w.write_all(pt).await.is_err() || bridge_w.flush().await.is_err() {
+                    break;
+                }
+            }
+            let _ = bridge_w.shutdown().await;
+        };
+
+        tokio::join!(uplink, downlink);
+    });
+
+    Ok(app_stream)
+}

@@ -21,21 +21,26 @@ use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
 use crate::config::{
-    HttpOutboundSettings, SocksOutboundSettings, StreamSettings, VlessOutboundSettings,
+    HttpOutboundSettings, ShadowsocksOutboundSettings, SocksOutboundSettings, StreamSettings,
+    TrojanOutboundSettings, VlessOutboundSettings, VmessOutboundSettings,
 };
 use crate::net::addr::Destination;
 use crate::outbound::wireguard::WgTcpStream;
-use crate::protocol::trojan::encode_socks5_addr;
+use crate::protocol::shadowsocks::{spawn_ss2022_client_bridge, Ss2022Cipher};
+use crate::protocol::trojan::{encode_socks5_addr, encode_trojan_request, TrojanCommand};
 use crate::protocol::vless::{encode_request_header, VlessCommand};
+use crate::protocol::vmess::spawn_vmess_client_bridge;
 use crate::transport::tls::ensure_crypto_provider;
 
-/// Unified outbound TCP stream supporting direct TCP, TLS-wrapped relays, SOCKS5/HTTP, and WireGuard.
+/// Unified outbound TCP stream supporting direct TCP, TLS-wrapped relays, SOCKS5/HTTP,
+/// Trojan, Shadowsocks 2022, VMess AEAD, and WireGuard.
 pub enum OutboundStream {
     Direct(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
     VlessPlain(VlessClientStream<TcpStream>),
     VlessTls(Box<VlessClientStream<TlsStream<TcpStream>>>),
     WireGuard(WgTcpStream),
+    Duplex(tokio::io::DuplexStream),
 }
 
 impl AsyncRead for OutboundStream {
@@ -50,6 +55,7 @@ impl AsyncRead for OutboundStream {
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_read(cx, buf),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_read(cx, buf),
             OutboundStream::WireGuard(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::Duplex(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -66,6 +72,7 @@ impl AsyncWrite for OutboundStream {
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_write(cx, buf),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_write(cx, buf),
             OutboundStream::WireGuard(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::Duplex(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -76,6 +83,7 @@ impl AsyncWrite for OutboundStream {
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_flush(cx),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_flush(cx),
             OutboundStream::WireGuard(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::Duplex(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -86,6 +94,7 @@ impl AsyncWrite for OutboundStream {
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_shutdown(cx),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_shutdown(cx),
             OutboundStream::WireGuard(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::Duplex(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -624,4 +633,221 @@ fn build_optional_outbound_tls(
         }
     }
     Ok(Some((TlsConnector::from(Arc::new(client_cfg)), sni)))
+}
+
+// ---------- Trojan Outbound ----------
+
+#[derive(Clone)]
+pub struct TrojanOutbound {
+    pub tag: String,
+    pub server_addr: String,
+    pub server_port: u16,
+    pub password: String,
+    pub tls: Option<(TlsConnector, String)>,
+}
+
+impl std::fmt::Debug for TrojanOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrojanOutbound")
+            .field("tag", &self.tag)
+            .field("server_addr", &self.server_addr)
+            .field("server_port", &self.server_port)
+            .field("tls", &self.tls.as_ref().map(|(_, sni)| sni))
+            .finish()
+    }
+}
+
+impl TrojanOutbound {
+    pub fn from_config(
+        tag: String,
+        settings: TrojanOutboundSettings,
+        stream_settings: Option<&StreamSettings>,
+    ) -> Result<Self> {
+        let srv = settings
+            .servers
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("{tag}: trojan outbound requires at least one server"))?;
+        let tls = build_optional_outbound_tls(&srv.address, stream_settings)?;
+        Ok(Self {
+            tag,
+            server_addr: srv.address,
+            server_port: srv.port,
+            password: srv.password,
+            tls,
+        })
+    }
+
+    pub async fn dial_tcp(&self, dest: &Destination) -> Result<OutboundStream> {
+        let tcp = TcpStream::connect((self.server_addr.as_str(), self.server_port))
+            .await
+            .with_context(|| {
+                format!(
+                    "{}: failed to connect to upstream Trojan {}:{}",
+                    self.tag, self.server_addr, self.server_port
+                )
+            })?;
+        let _ = tcp.set_nodelay(true);
+
+        let hdr = encode_trojan_request(&self.password, &TrojanCommand::Tcp(dest.clone()));
+        if let Some((ref connector, ref sni_str)) = self.tls {
+            let sni = ServerName::try_from(sni_str.clone())
+                .map_err(|_| anyhow!("{}: invalid TLS serverName '{sni_str}'", self.tag))?;
+            let mut tls_stream = connector.connect(sni, tcp).await?;
+            tls_stream.write_all(&hdr).await?;
+            tls_stream.flush().await?;
+            Ok(OutboundStream::Tls(Box::new(tls_stream)))
+        } else {
+            let mut tcp = tcp;
+            tcp.write_all(&hdr).await?;
+            tcp.flush().await?;
+            Ok(OutboundStream::Direct(tcp))
+        }
+    }
+}
+
+// ---------- Shadowsocks 2022 Outbound (Single-User & Multi-User EIH) ----------
+
+#[derive(Debug, Clone)]
+pub struct ShadowsocksOutbound {
+    pub tag: String,
+    pub server_addr: String,
+    pub server_port: u16,
+    pub cipher: Ss2022Cipher,
+    pub server_psk: Option<Vec<u8>>,
+    pub user_psk: Vec<u8>,
+}
+
+impl ShadowsocksOutbound {
+    pub fn from_config(tag: String, settings: ShadowsocksOutboundSettings) -> Result<Self> {
+        let srv =
+            settings.servers.into_iter().next().ok_or_else(|| {
+                anyhow!("{tag}: shadowsocks outbound requires at least one server")
+            })?;
+        let cipher = Ss2022Cipher::parse(&srv.method)?;
+        let parts: Vec<&str> = srv.password.split(':').collect();
+        let (server_psk, user_psk) = match parts.as_slice() {
+            [single] => {
+                let psk = STANDARD.decode(single.trim())?;
+                if psk.len() != cipher.key_len() {
+                    bail!("{tag}: invalid Shadowsocks 2022 PSK length");
+                }
+                (None, psk)
+            }
+            [s_b64, u_b64] => {
+                let spsk = STANDARD.decode(s_b64.trim())?;
+                let upsk = STANDARD.decode(u_b64.trim())?;
+                if spsk.len() != cipher.key_len() || upsk.len() != cipher.key_len() {
+                    bail!("{tag}: invalid Shadowsocks 2022 EIH PSK length");
+                }
+                (Some(spsk), upsk)
+            }
+            _ => bail!("{tag}: expected 'psk' or 'server_psk:user_psk' in shadowsocks password"),
+        };
+        Ok(Self {
+            tag,
+            server_addr: srv.address,
+            server_port: srv.port,
+            cipher,
+            server_psk,
+            user_psk,
+        })
+    }
+
+    pub async fn dial_tcp(&self, dest: &Destination) -> Result<OutboundStream> {
+        let tcp = TcpStream::connect((self.server_addr.as_str(), self.server_port))
+            .await
+            .with_context(|| {
+                format!(
+                    "{}: failed to connect to upstream Shadowsocks {}:{}",
+                    self.tag, self.server_addr, self.server_port
+                )
+            })?;
+        let _ = tcp.set_nodelay(true);
+        let duplex = spawn_ss2022_client_bridge(
+            tcp,
+            self.cipher,
+            self.server_psk.clone(),
+            self.user_psk.clone(),
+            dest,
+        )
+        .await?;
+        Ok(OutboundStream::Duplex(duplex))
+    }
+}
+
+// ---------- VMess AEAD Outbound ----------
+
+#[derive(Clone)]
+pub struct VmessOutbound {
+    pub tag: String,
+    pub server_addr: String,
+    pub server_port: u16,
+    pub uuid: Uuid,
+    pub security: Option<String>,
+    pub tls: Option<(TlsConnector, String)>,
+}
+
+impl std::fmt::Debug for VmessOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmessOutbound")
+            .field("tag", &self.tag)
+            .field("server_addr", &self.server_addr)
+            .field("server_port", &self.server_port)
+            .field("security", &self.security)
+            .field("tls", &self.tls.as_ref().map(|(_, sni)| sni))
+            .finish()
+    }
+}
+
+impl VmessOutbound {
+    pub fn from_config(
+        tag: String,
+        settings: VmessOutboundSettings,
+        stream_settings: Option<&StreamSettings>,
+    ) -> Result<Self> {
+        let vnext = settings
+            .vnext
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("{tag}: vmess outbound requires vnext"))?;
+        let user = vnext
+            .users
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("{tag}: vmess outbound requires a user"))?;
+        let uuid = Uuid::parse_str(&user.id)?;
+        let tls = build_optional_outbound_tls(&vnext.address, stream_settings)?;
+        Ok(Self {
+            tag,
+            server_addr: vnext.address,
+            server_port: vnext.port,
+            uuid,
+            security: user.security,
+            tls,
+        })
+    }
+
+    pub async fn dial_tcp(&self, dest: &Destination) -> Result<OutboundStream> {
+        let tcp = TcpStream::connect((self.server_addr.as_str(), self.server_port))
+            .await
+            .with_context(|| {
+                format!(
+                    "{}: failed to connect to upstream VMess {}:{}",
+                    self.tag, self.server_addr, self.server_port
+                )
+            })?;
+        let _ = tcp.set_nodelay(true);
+
+        let duplex = if let Some((ref connector, ref sni_str)) = self.tls {
+            let sni = ServerName::try_from(sni_str.clone())
+                .map_err(|_| anyhow!("{}: invalid TLS serverName '{sni_str}'", self.tag))?;
+            let tls_stream = connector.connect(sni, tcp).await?;
+            spawn_vmess_client_bridge(tls_stream, &self.uuid, dest, self.security.as_deref())
+                .await?
+        } else {
+            spawn_vmess_client_bridge(tcp, &self.uuid, dest, self.security.as_deref()).await?
+        };
+        Ok(OutboundStream::Duplex(duplex))
+    }
 }

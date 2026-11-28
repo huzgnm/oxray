@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -17,12 +18,13 @@ use crate::config::{
 use crate::net::access_log::AccessLogger;
 use crate::net::dns::DnsResolver;
 use crate::outbound::apply_tcp_sockopt;
+use crate::outbound::observatory::{ObservatoryRunner, ObservatoryState, ProbeSpec};
 use crate::protocol::shadowsocks::ShadowsocksHandler;
 use crate::protocol::trojan::TrojanHandler;
 use crate::protocol::vless::VlessHandler;
 use crate::protocol::vmess::VmessHandler;
 use crate::protocol::{InboundProtocol, SessionServices};
-use crate::router::Router;
+use crate::router::{HotRouter, Router};
 use crate::stats::StatsRegistry;
 use crate::transport::grpc::GrpcAcceptor;
 use crate::transport::httpupgrade::HttpUpgradeAcceptor;
@@ -68,6 +70,78 @@ impl TlsReloadHandle {
     }
 }
 
+/// Handle allowing zero-downtime hot reload of TLS certificates, routing rules, outbounds, and DNS
+/// (triggered on Unix `SIGHUP`, `POST /api/v1/reload`, or tests).
+#[derive(Clone)]
+pub struct ReloadHandle {
+    /// Running inbound handlers, for syncing users on reload.
+    inbound_handlers: HashMap<String, crate::protocol::InboundProtocol>,
+    /// Inbound config currently in effect.
+    inbound_configs: Arc<std::sync::Mutex<Vec<crate::config::InboundConfig>>>,
+    tls_reload: TlsReloadHandle,
+    router: HotRouter,
+    dns: Arc<RwLock<Option<Arc<DnsResolver>>>>,
+    observatory: Arc<ObservatoryState>,
+    config_path: Option<PathBuf>,
+}
+
+impl ReloadHandle {
+    /// Reloads TLS certificates from disk without interrupting active connections.
+    pub fn reload_tls(&self) -> Result<()> {
+        self.tls_reload.reload_all()
+    }
+
+    /// Atomically swaps in validated outbounds, routing rules/balancers, DNS config, and reloads TLS certs.
+    pub fn reload_config(&self, cfg: &XrayConfig) -> Result<crate::reload::ReloadReport> {
+        cfg.validate()?;
+        let new_router = Arc::new(Router::build_with_observatory(
+            &cfg.outbounds,
+            cfg.routing.as_ref(),
+            Arc::clone(&self.observatory),
+        )?);
+        let new_dns = match &cfg.dns {
+            Some(dcfg) => Some(Arc::new(DnsResolver::from_config(dcfg)?)),
+            None => None,
+        };
+        self.tls_reload.reload_all()?;
+        self.router.swap(new_router);
+        if let Ok(mut guard) = self.dns.write() {
+            *guard = new_dns;
+        }
+        let report = match self.inbound_configs.lock() {
+            Ok(mut current) => {
+                let report =
+                    crate::reload::sync_inbounds(&current, &cfg.inbounds, &self.inbound_handlers);
+                *current = crate::reload::running_after(&current, &cfg.inbounds);
+                report
+            }
+            Err(_) => crate::reload::ReloadReport::default(),
+        };
+        for item in &report.restart_required {
+            tracing::warn!("reload: {item}; restart oxray to apply it");
+        }
+        tracing::info!(
+            users_added = report.users_added.len(),
+            users_removed = report.users_removed.len(),
+            "hot-reloaded routing, outbounds, DNS, TLS certificates and users"
+        );
+        Ok(report)
+    }
+
+    /// Re-reads the config file from disk (if started from a file) and applies it atomically;
+    /// otherwise reloads TLS certificates.
+    pub fn reload_from_disk(&self) -> Result<crate::reload::ReloadReport> {
+        if let Some(ref path) = self.config_path {
+            let cfg = XrayConfig::from_file(path)
+                .with_context(|| format!("failed to re-read config from {}", path.display()))?;
+            self.reload_config(&cfg)
+        } else {
+            self.reload_tls()?;
+            Ok(crate::reload::ReloadReport::default())
+        }
+    }
+}
+
 struct BoundInbound {
     tag: String,
     listener: TcpListener,
@@ -86,14 +160,40 @@ pub struct Server {
     api_server: Option<BoundApiServer>,
     handshake_timeout: Duration,
     tls_reload: TlsReloadHandle,
+    reload_handle: ReloadHandle,
+    observatory: Arc<ObservatoryState>,
+    observatory_runner: Option<ObservatoryRunner>,
 }
 
 impl Server {
     pub async fn build(config: XrayConfig) -> Result<Self> {
+        Self::build_with_path(config, None).await
+    }
+
+    pub async fn build_with_path(config: XrayConfig, config_path: Option<PathBuf>) -> Result<Self> {
         config.validate()?;
 
         let handshake_timeout = config.handshake_timeout();
-        let router = Arc::new(Router::build(&config.outbounds, config.routing.as_ref())?);
+        let observatory = Arc::new(ObservatoryState::new());
+        let initial_router = Arc::new(Router::build_with_observatory(
+            &config.outbounds,
+            config.routing.as_ref(),
+            Arc::clone(&observatory),
+        )?);
+        let observatory_runner = config
+            .observatory
+            .as_ref()
+            .map(ProbeSpec::from_observatory)
+            .or_else(|| config.burst_observatory.as_ref().map(ProbeSpec::from_burst))
+            .map(|spec| {
+                ObservatoryRunner::new(
+                    spec,
+                    initial_router.outbounds_list(),
+                    Arc::clone(&observatory),
+                )
+            });
+
+        let hot_router = HotRouter::new(initial_router);
         let policy_has_limits = config.policy.as_ref().is_some_and(|p| {
             p.levels.values().any(|l| {
                 l.max_connections.is_some_and(|n| n > 0) || l.max_ips.is_some_and(|n| n > 0)
@@ -105,10 +205,11 @@ impl Server {
         } else {
             None
         };
-        let dns = match &config.dns {
+        let dns_inner = match &config.dns {
             Some(dcfg) => Some(Arc::new(DnsResolver::from_config(dcfg)?)),
             None => None,
         };
+        let dns = Arc::new(RwLock::new(dns_inner));
         let access_log = match config.log.as_ref().and_then(|l| l.access.as_deref()) {
             Some(path) if !path.is_empty() && !path.eq_ignore_ascii_case("none") => {
                 Some(AccessLogger::open(path).await?)
@@ -158,12 +259,27 @@ impl Server {
             inbounds.extend(bound_list);
         }
 
+        let tls_reload = TlsReloadHandle {
+            acceptors: tls_acceptors,
+        };
+        let reload_handle = ReloadHandle {
+            inbound_handlers: inbound_registry.clone(),
+            inbound_configs: Arc::new(std::sync::Mutex::new(config.inbounds.clone())),
+            tls_reload: tls_reload.clone(),
+            router: hot_router.clone(),
+            dns: Arc::clone(&dns),
+            observatory: Arc::clone(&observatory),
+            config_path,
+        };
+
         let api_server = if let Some(addr) = api_bind_addr {
             let ctx = Arc::new(ApiContext {
                 stats: stats
                     .clone()
                     .unwrap_or_else(|| Arc::new(StatsRegistry::new())),
                 inbounds: inbound_registry,
+                observatory: Arc::clone(&observatory),
+                reload_handle: Some(reload_handle.clone()),
             });
             Some(BoundApiServer::bind(addr, ctx).await?)
         } else {
@@ -173,16 +289,17 @@ impl Server {
         Ok(Self {
             inbounds,
             services: SessionServices {
-                router,
+                router: hot_router,
                 stats,
                 dns,
                 access_log,
             },
             api_server,
             handshake_timeout,
-            tls_reload: TlsReloadHandle {
-                acceptors: tls_acceptors,
-            },
+            tls_reload,
+            reload_handle,
+            observatory,
+            observatory_runner,
         })
     }
 
@@ -205,6 +322,14 @@ impl Server {
         self.tls_reload.clone()
     }
 
+    pub fn reload_handle(&self) -> ReloadHandle {
+        self.reload_handle.clone()
+    }
+
+    pub fn observatory(&self) -> Arc<ObservatoryState> {
+        Arc::clone(&self.observatory)
+    }
+
     pub async fn run(self) -> Result<()> {
         self.run_until(shutdown_signal()).await
     }
@@ -214,12 +339,20 @@ impl Server {
         F: Future<Output = ()>,
     {
         let (tx, rx) = watch::channel(false);
-        let mut handles = Vec::with_capacity(self.inbounds.len() * 2 + 2);
+        let mut handles = Vec::with_capacity(self.inbounds.len() * 2 + 3);
 
-        // Spawn Unix SIGHUP listener for zero-downtime TLS certificate hot reload
+        // Spawn Observatory active health-checker if configured
+        if let Some(obs_runner) = self.observatory_runner {
+            let obs_rx = rx.clone();
+            handles.push(tokio::spawn(async move {
+                obs_runner.run(obs_rx).await;
+            }));
+        }
+
+        // Spawn Unix SIGHUP listener for zero-downtime config/TLS hot reload
         #[cfg(unix)]
         {
-            let reload_handle = self.tls_reload.clone();
+            let reload_handle = self.reload_handle.clone();
             let mut hup_rx = rx.clone();
             handles.push(tokio::spawn(async move {
                 if let Ok(mut sighup) =
@@ -229,8 +362,8 @@ impl Server {
                         tokio::select! {
                             _ = hup_rx.changed() => break,
                             _ = sighup.recv() => {
-                                if let Err(e) = reload_handle.reload_all() {
-                                    tracing::error!(error = %e, "SIGHUP TLS reload failed; keeping active certs");
+                                if let Err(e) = reload_handle.reload_from_disk() {
+                                    tracing::error!(error = %e, "SIGHUP hot reload failed; keeping active config");
                                 }
                             }
                         }
@@ -256,7 +389,7 @@ impl Server {
                 (inbound.udp_listener, &inbound.handler)
             {
                 let ss_c = Arc::clone(ss);
-                let router_u = Arc::clone(&services.router);
+                let router_u = services.router.current();
                 let stats_u = services.stats.clone();
                 let rx_u = rx.clone();
                 handles.push(tokio::spawn(async move {

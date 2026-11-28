@@ -20,11 +20,41 @@ pub struct XrayConfig {
     pub stats: Option<serde_json::Value>,
     pub api: Option<ApiConfig>,
     pub policy: Option<PolicyConfig>,
+    pub observatory: Option<ObservatoryConfig>,
+    pub burst_observatory: Option<BurstObservatoryConfig>,
     #[serde(default)]
     pub inbounds: Vec<InboundConfig>,
     #[serde(default)]
     pub outbounds: Vec<OutboundConfig>,
     pub routing: Option<RoutingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservatoryConfig {
+    #[serde(default)]
+    pub subject_selector: Vec<String>,
+    pub probe_url: Option<String>,
+    pub probe_interval: Option<String>,
+    #[serde(default)]
+    pub enable_concurrency: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BurstObservatoryConfig {
+    #[serde(default)]
+    pub subject_selector: Vec<String>,
+    pub ping_config: Option<BurstPingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BurstPingConfig {
+    pub destination: Option<String>,
+    pub interval: Option<String>,
+    pub sampling: Option<usize>,
+    pub timeout: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -576,6 +606,57 @@ pub struct HttpUserConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TrojanOutboundSettings {
+    pub servers: Vec<TrojanServerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrojanServerConfig {
+    pub address: String,
+    pub port: u16,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowsocksOutboundSettings {
+    pub servers: Vec<ShadowsocksServerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowsocksServerConfig {
+    pub address: String,
+    pub port: u16,
+    pub method: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmessOutboundSettings {
+    pub vnext: Vec<VmessVnextConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmessVnextConfig {
+    pub address: String,
+    pub port: u16,
+    pub users: Vec<VmessOutboundUser>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmessOutboundUser {
+    pub id: String,
+    #[serde(default)]
+    pub security: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WireGuardOutboundSettings {
     pub secret_key: String,
     #[serde(default)]
@@ -876,6 +957,56 @@ impl XrayConfig {
                         bail!("{tag}: http outbound requires at least one server");
                     }
                 }
+                "trojan" => {
+                    let t: TrojanOutboundSettings =
+                        serde_json::from_value(outbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid trojan outbound settings"))?;
+                    let first = t
+                        .servers
+                        .first()
+                        .with_context(|| format!("{tag}: trojan outbound requires servers"))?;
+                    if first.password.is_empty() {
+                        bail!("{tag}: trojan outbound password must not be empty");
+                    }
+                }
+                "shadowsocks" => {
+                    let s: ShadowsocksOutboundSettings =
+                        serde_json::from_value(outbound.settings.clone()).with_context(|| {
+                            format!("{tag}: invalid shadowsocks outbound settings")
+                        })?;
+                    let first = s
+                        .servers
+                        .first()
+                        .with_context(|| format!("{tag}: shadowsocks outbound requires servers"))?;
+                    let cipher = crate::protocol::shadowsocks::Ss2022Cipher::parse(&first.method)?;
+                    for part in first.password.split(':') {
+                        let raw = STANDARD.decode(part.trim()).with_context(|| {
+                            format!("{tag}: shadowsocks outbound password must be base64")
+                        })?;
+                        if raw.len() != cipher.key_len() {
+                            bail!(
+                                "{tag}: shadowsocks outbound PSK length mismatch (expected {} bytes, got {})",
+                                cipher.key_len(),
+                                raw.len()
+                            );
+                        }
+                    }
+                }
+                "vmess" => {
+                    let v: VmessOutboundSettings =
+                        serde_json::from_value(outbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid vmess outbound settings"))?;
+                    let first = v
+                        .vnext
+                        .first()
+                        .with_context(|| format!("{tag}: vmess outbound requires vnext"))?;
+                    let user = first
+                        .users
+                        .first()
+                        .with_context(|| format!("{tag}: vmess outbound vnext requires a user"))?;
+                    Uuid::parse_str(&user.id)
+                        .with_context(|| format!("{tag}: invalid vmess outbound user UUID"))?;
+                }
                 "wireguard" => {
                     let wg: WireGuardOutboundSettings =
                         serde_json::from_value(outbound.settings.clone())
@@ -886,7 +1017,7 @@ impl XrayConfig {
                         .with_context(|| format!("{tag}: invalid wireguard settings"))?;
                 }
                 other => bail!(
-                    "{tag}: unsupported outbound protocol '{other}' (currently supported: freedom, blackhole, socks, http, vless, wireguard)"
+                    "{tag}: unsupported outbound protocol '{other}' (currently supported: freedom, blackhole, socks, http, vless, trojan, shadowsocks, vmess, wireguard)"
                 ),
             }
             outbound_tags.insert(tag);

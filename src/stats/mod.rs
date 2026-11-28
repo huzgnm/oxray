@@ -357,6 +357,108 @@ impl StatsRegistry {
         results.sort_by(|a, b| a.0.cmp(&b.0));
         results
     }
+
+    /// Exports live metrics in Prometheus text exposition format (0.0.4).
+    pub fn render_prometheus(
+        &self,
+        observatory: Option<&crate::outbound::observatory::ObservatoryState>,
+    ) -> String {
+        let mut out = String::with_capacity(2048);
+        out.push_str("# HELP oxray_uptime_seconds Node uptime in seconds.\n");
+        out.push_str("# TYPE oxray_uptime_seconds gauge\n");
+        out.push_str(&format!("oxray_uptime_seconds {}\n", self.uptime_secs()));
+
+        let counters = self.query("", false);
+        if !counters.is_empty() {
+            out.push_str("# HELP oxray_traffic_bytes_total Total proxied bytes by scope, tag, and direction.\n");
+            out.push_str("# TYPE oxray_traffic_bytes_total counter\n");
+            for (name, val) in counters {
+                let parts: Vec<&str> = name.split(">>>").collect();
+                if parts.len() == 4 && parts[2] == "traffic" {
+                    let scope = prom_escape(parts[0]);
+                    let tag = prom_escape(parts[1]);
+                    let dir = prom_escape(parts[3]);
+                    out.push_str(&format!(
+                        "oxray_traffic_bytes_total{{scope=\"{scope}\",tag=\"{tag}\",direction=\"{dir}\"}} {val}\n"
+                    ));
+                }
+            }
+        }
+
+        if let Ok(guard) = self.online.read() {
+            if !guard.is_empty() {
+                out.push_str("# HELP oxray_user_online_connections Active concurrent connections per user.\n");
+                out.push_str("# TYPE oxray_user_online_connections gauge\n");
+                let mut rows: Vec<(String, i64)> = guard
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.load(Ordering::Relaxed).max(0)))
+                    .collect();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, val) in rows {
+                    let user = k
+                        .strip_prefix("user>>>")
+                        .and_then(|s| s.strip_suffix(">>>online"))
+                        .unwrap_or(&k);
+                    out.push_str(&format!(
+                        "oxray_user_online_connections{{user=\"{}\"}} {val}\n",
+                        prom_escape(user)
+                    ));
+                }
+            }
+        }
+
+        if let Ok(guard) = self.online_ips.read() {
+            if !guard.is_empty() {
+                out.push_str(
+                    "# HELP oxray_user_online_ips Distinct active client IP addresses per user.\n",
+                );
+                out.push_str("# TYPE oxray_user_online_ips gauge\n");
+                let mut rows: Vec<(String, usize)> =
+                    guard.iter().map(|(u, m)| (u.clone(), m.len())).collect();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                for (u, cnt) in rows {
+                    out.push_str(&format!(
+                        "oxray_user_online_ips{{user=\"{}\"}} {cnt}\n",
+                        prom_escape(&u)
+                    ));
+                }
+            }
+        }
+
+        if let Some(obs) = observatory {
+            let snap = obs.snapshot();
+            if !snap.is_empty() {
+                out.push_str("# HELP oxray_outbound_alive Whether an observed outbound passed its latest health probe (1=up, 0=down).\n");
+                out.push_str("# TYPE oxray_outbound_alive gauge\n");
+                for h in &snap {
+                    out.push_str(&format!(
+                        "oxray_outbound_alive{{tag=\"{}\"}} {}\n",
+                        prom_escape(&h.tag),
+                        if h.alive { 1 } else { 0 }
+                    ));
+                }
+                out.push_str(
+                    "# HELP oxray_outbound_rtt_ms Latest observatory probe RTT in milliseconds.\n",
+                );
+                out.push_str("# TYPE oxray_outbound_rtt_ms gauge\n");
+                for h in &snap {
+                    out.push_str(&format!(
+                        "oxray_outbound_rtt_ms{{tag=\"{}\"}} {}\n",
+                        prom_escape(&h.tag),
+                        h.rtt_ms
+                    ));
+                }
+            }
+        }
+
+        out
+    }
+}
+
+fn prom_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 #[derive(Debug)]
