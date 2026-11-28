@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
@@ -32,17 +33,22 @@ enum DomainMatcher {
 }
 
 impl DomainMatcher {
-    fn parse(raw: &str) -> Self {
+    fn parse(raw: &str) -> Result<Self> {
         let lower = raw.trim().to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("full:") {
+        let matcher = if let Some(rest) = lower.strip_prefix("full:") {
             DomainMatcher::Full(rest.to_string())
         } else if let Some(rest) = lower.strip_prefix("domain:") {
             DomainMatcher::DomainSuffix(rest.to_string())
         } else if let Some(rest) = lower.strip_prefix("keyword:") {
             DomainMatcher::Substr(rest.to_string())
+        } else if let Some((prefix, _)) = lower.split_once(':') {
+            // geosite:, regexp:, ext:, dotless: ... would otherwise be treated as a plain
+            // substring and silently never match.
+            bail!("domain rule '{raw}': '{prefix}:' matching is not supported yet");
         } else {
             DomainMatcher::Substr(lower)
-        }
+        };
+        Ok(matcher)
     }
 
     fn matches(&self, host: &str) -> bool {
@@ -145,12 +151,74 @@ impl CompiledRule {
     }
 }
 
+/// Equivalent of Xray's `geoip:private` set (RFC 1918, loopback, link-local, CGNAT,
+/// documentation, benchmarking, multicast and reserved ranges).
+const GEOIP_PRIVATE: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.88.99.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "255.255.255.255/32",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+
+/// Expands one `ip` entry of a routing rule into concrete IP / CIDR strings,
+/// rejecting anything that would otherwise never match.
+fn expand_ip_rule(raw: &str) -> Result<Vec<String>> {
+    let entry = raw.trim();
+    if entry.eq_ignore_ascii_case("geoip:private") {
+        return Ok(GEOIP_PRIVATE.iter().map(|s| s.to_string()).collect());
+    }
+    let lower = entry.to_ascii_lowercase();
+    if lower.starts_with("geoip:") || lower.starts_with("ext:") || lower.starts_with('!') {
+        bail!("ip rule '{raw}': only IP, CIDR and geoip:private are supported yet");
+    }
+
+    let valid = match entry.split_once('/') {
+        Some((ip, prefix)) => match (ip.parse::<IpAddr>(), prefix.parse::<u8>()) {
+            (Ok(IpAddr::V4(_)), Ok(p)) => p <= 32,
+            (Ok(IpAddr::V6(_)), Ok(p)) => p <= 128,
+            _ => false,
+        },
+        None => entry.parse::<IpAddr>().is_ok(),
+    };
+    if !valid {
+        bail!("ip rule '{raw}': not a valid IP address or CIDR");
+    }
+    Ok(vec![entry.to_string()])
+}
+
+/// Checks that a routing rule only uses matchers oxray can evaluate.
+pub fn check_rule(rule: &RoutingRule) -> Result<()> {
+    compile_rule(rule).map(|_| ())
+}
+
 fn compile_rule(rule: &RoutingRule) -> Result<CompiledRule> {
     let domains = rule
         .domain
         .iter()
         .map(|d| DomainMatcher::parse(d))
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut ips = Vec::new();
+    for raw in &rule.ip {
+        ips.extend(expand_ip_rule(raw)?);
+    }
 
     let mut ports = Vec::new();
     if let Some(spec) = &rule.port {
@@ -190,7 +258,7 @@ fn compile_rule(rule: &RoutingRule) -> Result<CompiledRule> {
     Ok(CompiledRule {
         inbound_tags: rule.inbound_tag.clone(),
         domains,
-        ips: rule.ip.clone(),
+        ips,
         ports,
         networks,
         outbound_tag: rule.outbound_tag.clone(),
@@ -240,5 +308,67 @@ mod tests {
 
         let normal = Destination::tcp(Address::Domain("example.com".into()), 443);
         assert_eq!(router.route("vless-in", &normal).tag(), "direct");
+    }
+
+    fn config_with_rule(rule: &str) -> anyhow::Result<XrayConfig> {
+        let cfg = XrayConfig::from_json_str(&format!(
+            r#"{{
+                "inbounds": [{{
+                    "tag": "in",
+                    "port": 443,
+                    "protocol": "vless",
+                    "settings": {{ "clients": [{{ "id": "11111111-2222-3333-4444-555555555555" }}] }}
+                }}],
+                "outbounds": [
+                    {{ "tag": "direct", "protocol": "freedom" }},
+                    {{ "tag": "block", "protocol": "blackhole" }}
+                ],
+                "routing": {{ "rules": [{rule}] }}
+            }}"#
+        ))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    #[test]
+    fn geoip_private_blocks_lan_and_loopback() {
+        let cfg =
+            config_with_rule(r#"{ "ip": ["geoip:private"], "outboundTag": "block" }"#).unwrap();
+        let router = Router::build(&cfg.outbounds, cfg.routing.as_ref()).unwrap();
+
+        for ip in [
+            "192.168.1.1",
+            "10.1.2.3",
+            "127.0.0.1",
+            "169.254.169.254",
+            "fd00::1",
+            "::1",
+        ] {
+            let dest = Destination::tcp(
+                match ip.parse::<IpAddr>().unwrap() {
+                    IpAddr::V4(v4) => Address::Ipv4(v4),
+                    IpAddr::V6(v6) => Address::Ipv6(v6),
+                },
+                80,
+            );
+            assert_eq!(router.route("in", &dest).tag(), "block", "{ip}");
+        }
+
+        let public = Destination::tcp(Address::Ipv4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        assert_eq!(router.route("in", &public).tag(), "direct");
+    }
+
+    #[test]
+    fn unsupported_matchers_are_rejected_instead_of_ignored() {
+        for rule in [
+            r#"{ "ip": ["geoip:cn"], "outboundTag": "block" }"#,
+            r#"{ "ip": ["10.0.0.0/33"], "outboundTag": "block" }"#,
+            r#"{ "ip": ["not-an-ip"], "outboundTag": "block" }"#,
+            r#"{ "domain": ["geosite:category-ads-all"], "outboundTag": "block" }"#,
+            r#"{ "domain": ["regexp:^ads\\."], "outboundTag": "block" }"#,
+            r#"{ "ip": ["1.1.1.1"], "outboundTag": "missing" }"#,
+        ] {
+            assert!(config_with_rule(rule).is_err(), "should reject: {rule}");
+        }
     }
 }

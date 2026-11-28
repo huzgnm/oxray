@@ -11,6 +11,9 @@ use uuid::Uuid;
 
 use crate::config::{VlessFallbackConfig, VlessInboundSettings};
 use crate::net::addr::{Address, Destination};
+use crate::net::idle::{
+    copy_bidirectional_idle, ActivityTimer, CONN_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT,
+};
 use crate::router::Router;
 use crate::transport::ConnectionMeta;
 
@@ -155,7 +158,18 @@ impl VlessHandler {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut recorded = Vec::with_capacity(64);
-        let header = match read_request_header(&mut stream, &mut recorded, &self.clients).await {
+        let header_res = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            read_request_header(&mut stream, &mut recorded, &self.clients),
+        )
+        .await;
+        let Ok(header_res) = header_res else {
+            bail!(
+                "VLESS request header not received within {}s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            );
+        };
+        let header = match header_res {
             Ok(h) => h,
             Err(err) => {
                 if let Some(fb) = self.select_fallback(&meta) {
@@ -209,7 +223,8 @@ impl VlessHandler {
                 stream.write_all(&[header.version, 0x00]).await?;
                 stream.flush().await?;
 
-                let (up, down) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
+                let (up, down) =
+                    copy_bidirectional_idle(&mut stream, &mut remote, CONN_IDLE_TIMEOUT).await?;
                 tracing::debug!(
                     inbound = %self.tag,
                     user = %client.email,
@@ -342,7 +357,12 @@ where
         ADDR_TYPE_IPV6 => {
             let mut ip = [0u8; 16];
             read_exact_recorded(stream, recorded, &mut ip).await?;
-            Address::Ipv6(Ipv6Addr::from(ip))
+            let v6 = Ipv6Addr::from(ip);
+            // Treat ::ffff:a.b.c.d as IPv4 (like Xray) so IPv4 routing rules still apply.
+            match v6.to_ipv4_mapped() {
+                Some(v4) => Address::Ipv4(v4),
+                None => Address::Ipv6(v6),
+            }
         }
         other => return Err(VlessParseError::UnsupportedAddressType(other)),
     };
@@ -433,54 +453,65 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut client_read, mut client_write) = tokio::io::split(stream);
-    let mut recv_buf = vec![0u8; 65535];
-    let mut send_buf = vec![0u8; 65535];
-    let mut header_sent = false;
-    let mut len_buf = [0u8; 2];
+    let activity = ActivityTimer::new();
 
-    loop {
-        let timeout = tokio::time::sleep(UDP_IDLE_TIMEOUT);
-        tokio::pin!(timeout);
-
-        tokio::select! {
-            _ = &mut timeout => {
-                tracing::trace!(%target_addr, "VLESS UDP session idle timeout");
-                break;
+    // Each direction runs as one long-lived future. Racing whole loops (instead of
+    // individual reads inside a per-packet `select!`) guarantees a length prefix is
+    // never half-consumed and dropped when the other direction becomes ready first.
+    let uplink = async {
+        let mut len_buf = [0u8; 2];
+        let mut buf = vec![0u8; u16::MAX as usize];
+        loop {
+            match client_read.read_exact(&mut len_buf).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e),
             }
-            read_res = client_read.read_exact(&mut len_buf) => {
-                match read_res {
-                    Ok(_) => {
-                        let pkt_len = u16::from_be_bytes(len_buf) as usize;
-                        if pkt_len == 0 {
-                            continue;
-                        }
-                        client_read.read_exact(&mut send_buf[..pkt_len]).await?;
-                        udp_socket.send(&send_buf[..pkt_len]).await?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        break;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+            let pkt_len = u16::from_be_bytes(len_buf) as usize;
+            if pkt_len == 0 {
+                continue;
             }
-            udp_res = udp_socket.recv(&mut recv_buf) => {
-                let n = udp_res?;
-                if n > u16::MAX as usize {
-                    continue;
-                }
-                if !header_sent {
-                    client_write.write_all(&[version, 0x00]).await?;
-                    header_sent = true;
-                }
-                client_write.write_all(&(n as u16).to_be_bytes()).await?;
-                client_write.write_all(&recv_buf[..n]).await?;
-                client_write.flush().await?;
-            }
+            client_read.read_exact(&mut buf[..pkt_len]).await?;
+            activity.touch();
+            udp_socket.send(&buf[..pkt_len]).await?;
         }
-    }
+    };
+
+    let downlink = async {
+        let mut buf = vec![0u8; u16::MAX as usize];
+        let mut frame = Vec::with_capacity(u16::MAX as usize + 4);
+        let mut header_sent = false;
+        loop {
+            let n = match udp_socket.recv(&mut buf).await {
+                Ok(n) => n,
+                // ICMP port-unreachable from an earlier datagram; keep the session alive.
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
+                Err(e) => return Err(e),
+            };
+            activity.touch();
+            frame.clear();
+            if !header_sent {
+                frame.extend_from_slice(&[version, 0x00]);
+                header_sent = true;
+            }
+            frame.extend_from_slice(&(n as u16).to_be_bytes());
+            frame.extend_from_slice(&buf[..n]);
+            client_write.write_all(&frame).await?;
+            client_write.flush().await?;
+        }
+    };
+
+    let result: std::io::Result<()> = tokio::select! {
+        res = uplink => res,
+        res = downlink => res,
+        _ = activity.wait_idle(UDP_IDLE_TIMEOUT) => {
+            tracing::trace!(%target_addr, "VLESS UDP session idle timeout");
+            Ok(())
+        }
+    };
 
     let _ = client_write.shutdown().await;
-    Ok(())
+    result.map_err(Into::into)
 }
 
 async fn run_fallback<S>(
@@ -507,7 +538,7 @@ where
         backend.write_all(recorded).await?;
     }
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+    let _ = copy_bidirectional_idle(&mut client, &mut backend, CONN_IDLE_TIMEOUT).await;
     Ok(())
 }
 
@@ -650,5 +681,73 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, VlessParseError::UnsupportedVersion(b'G')));
         assert_eq!(recorded, b"G");
+    }
+
+    #[tokio::test]
+    async fn ipv4_mapped_ipv6_destination_is_normalized() {
+        let uuid = Uuid::new_v4();
+        let mapped: Ipv6Addr = "::ffff:127.0.0.1".parse().unwrap();
+        let dest = Destination::tcp(Address::Ipv6(mapped), 22);
+        let raw = encode_request_header(&uuid, "", &VlessCommand::Tcp(dest)).unwrap();
+
+        let mut clients = HashMap::new();
+        clients.insert(
+            *uuid.as_bytes(),
+            VlessClient {
+                uuid,
+                email: String::new(),
+                level: 0,
+                flow: String::new(),
+            },
+        );
+
+        let mut recorded = Vec::new();
+        let parsed = read_request_header(&mut Cursor::new(raw), &mut recorded, &clients)
+            .await
+            .unwrap();
+        assert_eq!(
+            parsed.command,
+            VlessCommand::Tcp(Destination::tcp(
+                Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1)),
+                22
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_relay_keeps_framing_when_downlink_interrupts_uplink() {
+        use tokio::net::UdpSocket;
+
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        relay_sock.connect(target_addr).await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+
+        let (mut client, server_side) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(relay_vless_udp(server_side, 0, relay_sock, target_addr));
+
+        // First byte of the length prefix for a 5-byte datagram.
+        client.write_all(&[0x00]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // A downlink datagram arrives while the uplink prefix is still incomplete.
+        target.send_to(b"noise", relay_addr).await.unwrap();
+        let mut resp = [0u8; 9];
+        client.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp, [0, 0, 0, 5, b'n', b'o', b'i', b's', b'e']);
+
+        // Finish the uplink frame; it must reach the target intact.
+        client.write_all(&[0x05]).await.unwrap();
+        client.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 16];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+            .await
+            .expect("uplink datagram lost")
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello");
+
+        drop(client);
+        relay.await.unwrap().unwrap();
     }
 }

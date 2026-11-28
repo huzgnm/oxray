@@ -311,6 +311,22 @@ impl XrayConfig {
             }
         }
 
+        if let Some(routing) = &self.routing {
+            for (idx, rule) in routing.rules.iter().enumerate() {
+                let known = self
+                    .outbounds
+                    .iter()
+                    .any(|o| o.tag.as_deref() == Some(rule.outbound_tag.as_str()));
+                if !known {
+                    bail!(
+                        "routing.rules[{idx}]: unknown outboundTag '{}'",
+                        rule.outbound_tag
+                    );
+                }
+                crate::router::check_rule(rule).with_context(|| format!("routing.rules[{idx}]"))?;
+            }
+        }
+
         Ok(())
     }
 }

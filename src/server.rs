@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::{InboundConfig, VlessInboundSettings, XrayConfig};
+use crate::net::idle::HANDSHAKE_TIMEOUT;
 use crate::protocol::vless::VlessHandler;
 use crate::router::Router;
 use crate::transport::tls::build_tls_acceptor;
@@ -101,7 +102,13 @@ impl Server {
 
                             tokio::spawn(async move {
                                 let (stream, meta) = if let Some(acceptor) = tls {
-                                    match acceptor.accept(tcp_stream).await {
+                                    let handshake =
+                                        tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp_stream)).await;
+                                    let Ok(handshake) = handshake else {
+                                        tracing::debug!(%peer_addr, "TLS handshake timed out");
+                                        return;
+                                    };
+                                    match handshake {
                                         Ok(tls_stream) => {
                                             let (_, conn) = tls_stream.get_ref();
                                             let sni = conn.server_name().map(|s| s.to_string());
