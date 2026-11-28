@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use oxray::config::XrayConfig;
 use oxray::server::Server;
+use oxray::transport::reality;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -39,6 +40,12 @@ enum Commands {
     },
     /// Generate a random UUIDv4 for VLESS clients
     Uuid,
+    /// Generate an X25519 keypair for REALITY (compatible with `xray x25519`)
+    X25519 {
+        /// Optional existing private key (URL-safe base64) to derive its public key
+        #[arg(short = 'i', long = "input")]
+        input: Option<String>,
+    },
     /// Print version information
     Version,
 }
@@ -50,6 +57,15 @@ async fn main() -> Result<()> {
     match cli.command {
         Some(Commands::Uuid) => {
             println!("{}", Uuid::new_v4());
+            return Ok(());
+        }
+        Some(Commands::X25519 { input }) => {
+            let (priv_b64, pub_b64) = match input {
+                Some(pk) => reality::derive_x25519_keypair(&pk)?,
+                None => reality::generate_x25519_keypair(),
+            };
+            println!("Private key: {priv_b64}");
+            println!("Public key: {pub_b64}");
             return Ok(());
         }
         Some(Commands::Version) => {

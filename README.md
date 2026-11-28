@@ -15,9 +15,10 @@ Designed for low memory overhead, zero GC pauses, and drop-in compatibility with
 - [x] End-to-end integration test suite (TCP, UDP, TLS, fallback, blackhole routing)
 
 ### Phase 2 — Anti-Censorship & Transports
-- [ ] **REALITY** security layer
-- [ ] **XTLS-Vision** (`xtls-rprx-vision`) flow control
-- [ ] **WebSocket**, **gRPC**, and **XHTTP (SplitHTTP)** transports
+- [x] **REALITY** security layer (X25519 ECDH + HKDF-SHA256 + AES-256-GCM/ChaCha20-Poly1305 SessionId auth, ephemeral HMAC-SHA512 Ed25519 certificate, seamless camouflage `dest` mirroring, `oxray x25519` CLI)
+- [x] **XTLS-Vision** (`xtls-rprx-vision` / `xtls-rprx-vision-udp443` padding/unpadding state machine & direct passthrough + QUIC UDP/443 guard)
+- [x] **WebSocket** transport (`network: "ws"`, path/Host validation, `?ed=...` early data via `Sec-WebSocket-Protocol`)
+- [ ] **gRPC** and **XHTTP (SplitHTTP)** transports
 
 ### Phase 3 — Ecosystem & Production Operations
 - [ ] Additional protocols: **Trojan**, **Shadowsocks 2022**, **VMess**

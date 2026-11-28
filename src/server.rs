@@ -10,14 +10,30 @@ use tokio_rustls::TlsAcceptor;
 use crate::config::{InboundConfig, VlessInboundSettings, XrayConfig};
 use crate::protocol::vless::VlessHandler;
 use crate::router::Router;
+use crate::transport::reality::{RealityAcceptOutcome, RealityAcceptor};
 use crate::transport::tls::build_tls_acceptor;
+use crate::transport::ws::WsAcceptor;
 use crate::transport::{ConnectionMeta, InboundStream};
+
+#[derive(Clone)]
+enum SecurityLayer {
+    None,
+    Tls(TlsAcceptor),
+    Reality(Arc<RealityAcceptor>),
+}
+
+#[derive(Clone)]
+enum TransportLayer {
+    Tcp,
+    WebSocket(Arc<WsAcceptor>),
+}
 
 struct BoundInbound {
     tag: String,
     listener: TcpListener,
     local_addr: SocketAddr,
-    tls: Option<TlsAcceptor>,
+    security: SecurityLayer,
+    transport: TransportLayer,
     handler: Arc<VlessHandler>,
     tcp_nodelay: bool,
 }
@@ -67,10 +83,21 @@ impl Server {
             let router = Arc::clone(&self.router);
             let mut shutdown_rx = rx.clone();
 
+            let sec_label = match &inbound.security {
+                SecurityLayer::None => "none",
+                SecurityLayer::Tls(_) => "tls",
+                SecurityLayer::Reality(_) => "reality",
+            };
+            let trans_label = match &inbound.transport {
+                TransportLayer::Tcp => "tcp",
+                TransportLayer::WebSocket(_) => "ws",
+            };
+
             tracing::info!(
                 inbound = %inbound.tag,
                 addr = %inbound.local_addr,
-                tls = inbound.tls.is_some(),
+                transport = trans_label,
+                security = sec_label,
                 "listening for VLESS connections"
             );
 
@@ -94,14 +121,25 @@ impl Server {
                                 let _ = tcp_stream.set_nodelay(true);
                             }
 
-                            let tls = inbound.tls.clone();
+                            let security = inbound.security.clone();
+                            let transport = inbound.transport.clone();
                             let handler = Arc::clone(&inbound.handler);
                             let router = Arc::clone(&router);
                             let local_addr = inbound.local_addr;
 
                             tokio::spawn(async move {
-                                let (stream, meta) = if let Some(acceptor) = tls {
-                                    match acceptor.accept(tcp_stream).await {
+                                let (stream, meta) = match security {
+                                    SecurityLayer::None => (
+                                        InboundStream::Plain(tcp_stream),
+                                        ConnectionMeta {
+                                            peer_addr,
+                                            local_addr,
+                                            sni: None,
+                                            alpn: None,
+                                            is_tls_or_reality: false,
+                                        },
+                                    ),
+                                    SecurityLayer::Tls(acceptor) => match acceptor.accept(tcp_stream).await {
                                         Ok(tls_stream) => {
                                             let (_, conn) = tls_stream.get_ref();
                                             let sni = conn.server_name().map(|s| s.to_string());
@@ -115,6 +153,7 @@ impl Server {
                                                     local_addr,
                                                     sni,
                                                     alpn,
+                                                    is_tls_or_reality: true,
                                                 },
                                             )
                                         }
@@ -122,21 +161,42 @@ impl Server {
                                             tracing::debug!(%peer_addr, error = %e, "TLS handshake failed");
                                             return;
                                         }
+                                    },
+                                    SecurityLayer::Reality(acceptor) => {
+                                        match acceptor.accept(tcp_stream, peer_addr, local_addr).await {
+                                            Ok(RealityAcceptOutcome::Authenticated { stream, meta, client_version }) => {
+                                                tracing::debug!(%peer_addr, ?client_version, "authenticated REALITY client");
+                                                (InboundStream::Reality(stream), meta)
+                                            }
+                                            Ok(RealityAcceptOutcome::MirroredToDest) => {
+                                                return;
+                                            }
+                                            Err(e) => {
+                                                tracing::debug!(%peer_addr, error = %e, "REALITY accept failed");
+                                                return;
+                                            }
+                                        }
                                     }
-                                } else {
-                                    (
-                                        InboundStream::Plain(tcp_stream),
-                                        ConnectionMeta {
-                                            peer_addr,
-                                            local_addr,
-                                            sni: None,
-                                            alpn: None,
-                                        },
-                                    )
                                 };
 
-                                if let Err(e) = handler.handle_connection(stream, meta, router).await {
-                                    tracing::debug!(%peer_addr, error = %e, "connection ended with error");
+                                match transport {
+                                    TransportLayer::Tcp => {
+                                        if let Err(e) = handler.handle_connection(stream, meta, router).await {
+                                            tracing::debug!(%peer_addr, error = %e, "connection ended with error");
+                                        }
+                                    }
+                                    TransportLayer::WebSocket(ws_acceptor) => {
+                                        match ws_acceptor.accept(stream).await {
+                                            Ok(ws_stream) => {
+                                                if let Err(e) = handler.handle_connection(ws_stream, meta, router).await {
+                                                    tracing::debug!(%peer_addr, error = %e, "WS connection ended with error");
+                                                }
+                                            }
+                                            Err(e) => {
+                                                tracing::debug!(%peer_addr, error = %e, "WebSocket handshake failed");
+                                            }
+                                        }
+                                    }
                                 }
                             });
                         }
@@ -177,25 +237,55 @@ async fn bind_inbound(cfg: &InboundConfig, idx: usize) -> Result<BoundInbound> {
         .with_context(|| format!("{tag}: invalid VLESS settings"))?;
     let handler = Arc::new(VlessHandler::from_settings(tag.clone(), vless_settings)?);
 
-    let mut tls = None;
+    let mut security = SecurityLayer::None;
+    let mut transport = TransportLayer::Tcp;
     let mut tcp_nodelay = true;
+
     if let Some(stream) = &cfg.stream_settings {
         if let Some(sockopt) = &stream.sockopt {
             if let Some(nd) = sockopt.tcp_no_delay {
                 tcp_nodelay = nd;
             }
         }
+
+        let net = stream
+            .network
+            .as_deref()
+            .unwrap_or("tcp")
+            .to_ascii_lowercase();
+        match net.as_str() {
+            "tcp" | "raw" => transport = TransportLayer::Tcp,
+            "ws" | "websocket" => {
+                transport = TransportLayer::WebSocket(Arc::new(WsAcceptor::from_settings(
+                    stream.ws_settings.as_ref(),
+                )));
+            }
+            other => bail!("{tag}: unsupported stream network '{other}'"),
+        }
+
         let sec = stream
             .security
             .as_deref()
             .unwrap_or("none")
             .to_ascii_lowercase();
-        if sec == "tls" {
-            let tls_cfg = stream
-                .tls_settings
-                .as_ref()
-                .with_context(|| format!("{tag}: missing tlsSettings"))?;
-            tls = Some(build_tls_acceptor(tls_cfg)?);
+        match sec.as_str() {
+            "none" | "" => security = SecurityLayer::None,
+            "tls" => {
+                let tls_cfg = stream
+                    .tls_settings
+                    .as_ref()
+                    .with_context(|| format!("{tag}: missing tlsSettings"))?;
+                security = SecurityLayer::Tls(build_tls_acceptor(tls_cfg)?);
+            }
+            "reality" => {
+                let reality_cfg = stream
+                    .reality_settings
+                    .as_ref()
+                    .with_context(|| format!("{tag}: missing realitySettings"))?;
+                security =
+                    SecurityLayer::Reality(Arc::new(RealityAcceptor::from_settings(reality_cfg)?));
+            }
+            other => bail!("{tag}: unsupported security '{other}'"),
         }
     }
 
@@ -208,7 +298,8 @@ async fn bind_inbound(cfg: &InboundConfig, idx: usize) -> Result<BoundInbound> {
         tag,
         listener,
         local_addr,
-        tls,
+        security,
+        transport,
         handler,
         tcp_nodelay,
     })

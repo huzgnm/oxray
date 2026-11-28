@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::config::{VlessFallbackConfig, VlessInboundSettings};
 use crate::net::addr::{Address, Destination};
+use crate::protocol::vision::{relay_vless_vision, FLOW_VISION, FLOW_VISION_UDP443};
 use crate::router::Router;
 use crate::transport::ConnectionMeta;
 
@@ -182,12 +183,15 @@ impl VlessHandler {
             .authenticate(&header.uuid)
             .ok_or_else(|| anyhow!("authenticated client disappeared"))?;
 
-        if !header.flow.is_empty() {
-            tracing::warn!(
+        let use_vision = matches!(header.flow.as_str(), FLOW_VISION | FLOW_VISION_UDP443);
+
+        if use_vision && !client.flow.is_empty() && client.flow != header.flow {
+            tracing::debug!(
                 inbound = %self.tag,
                 user = %client.email,
-                flow = %header.flow,
-                "client requested VLESS flow control (XTLS-Vision is scheduled for Phase 2); proceeding with standard stream"
+                configured_flow = %client.flow,
+                requested_flow = %header.flow,
+                "client requested different Vision flow variant"
             );
         }
 
@@ -200,26 +204,53 @@ impl VlessHandler {
                     peer = %meta.peer_addr,
                     dest = %dest,
                     outbound = %outbound.tag(),
+                    vision = use_vision,
                     "accepted VLESS TCP"
                 );
 
                 let mut remote = outbound.dial_tcp(&dest).await?;
 
-                // Send VLESS v0 response header (version=0x00, addons_len=0x00)
-                stream.write_all(&[header.version, 0x00]).await?;
-                stream.flush().await?;
+                if use_vision {
+                    if !meta.is_tls_or_reality {
+                        bail!("XTLS-Vision requires outer TLS or REALITY transport");
+                    }
+                    let (up, down) =
+                        relay_vless_vision(stream, remote, header.uuid, header.version).await?;
+                    tracing::debug!(
+                        inbound = %self.tag,
+                        user = %client.email,
+                        dest = %dest,
+                        up_bytes = up,
+                        down_bytes = down,
+                        "closed VLESS Vision TCP session"
+                    );
+                } else {
+                    // Send VLESS v0 response header (version=0x00, addons_len=0x00)
+                    stream.write_all(&[header.version, 0x00]).await?;
+                    stream.flush().await?;
 
-                let (up, down) = tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
-                tracing::debug!(
-                    inbound = %self.tag,
-                    user = %client.email,
-                    dest = %dest,
-                    up_bytes = up,
-                    down_bytes = down,
-                    "closed VLESS TCP session"
-                );
+                    let (up, down) =
+                        tokio::io::copy_bidirectional(&mut stream, &mut remote).await?;
+                    tracing::debug!(
+                        inbound = %self.tag,
+                        user = %client.email,
+                        dest = %dest,
+                        up_bytes = up,
+                        down_bytes = down,
+                        "closed VLESS TCP session"
+                    );
+                }
             }
             VlessCommand::Udp(dest) => {
+                // XTLS-Vision blocks UDP/443 (QUIC) unless client explicitly uses `xtls-rprx-vision-udp443`
+                if (header.flow == FLOW_VISION || client.flow == FLOW_VISION)
+                    && dest.port == 443
+                    && header.flow != FLOW_VISION_UDP443
+                    && client.flow != FLOW_VISION_UDP443
+                {
+                    bail!("XTLS-Vision rejected UDP/443 (QUIC) traffic to {dest}");
+                }
+
                 let outbound = router.route(&self.tag, &dest);
                 tracing::info!(
                     inbound = %self.tag,
@@ -380,7 +411,6 @@ fn parse_addons_flow(data: &[u8]) -> String {
         let wire_type = tag & 0x07;
         match wire_type {
             2 => {
-                // Length-delimited
                 let Some((len, consumed)) = decode_varint(&data[i..]) else {
                     break;
                 };
@@ -395,7 +425,6 @@ fn parse_addons_flow(data: &[u8]) -> String {
                 i = end;
             }
             0 => {
-                // Varint
                 let Some((_, consumed)) = decode_varint(&data[i..]) else {
                     break;
                 };

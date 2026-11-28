@@ -1,10 +1,13 @@
 pub mod jsonc;
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -121,6 +124,8 @@ pub struct StreamSettings {
     pub network: Option<String>,
     pub security: Option<String>,
     pub tls_settings: Option<TlsSettings>,
+    pub reality_settings: Option<RealitySettings>,
+    pub ws_settings: Option<WsSettings>,
     pub sockopt: Option<SockoptConfig>,
 }
 
@@ -144,6 +149,85 @@ pub struct TlsCertificateConfig {
     pub certificate: Option<Vec<String>>,
     pub key: Option<Vec<String>>,
     pub usage: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RealitySettings {
+    #[serde(default)]
+    pub show: bool,
+    /// Camouflage target address (`host:port` or port number), also accepted as `target` in newer Xray configs.
+    #[serde(alias = "target")]
+    pub dest: Option<FallbackDest>,
+    #[serde(default)]
+    pub xver: u8,
+    #[serde(default)]
+    pub server_names: Vec<String>,
+    pub private_key: String,
+    #[serde(default)]
+    pub min_client_ver: String,
+    #[serde(default)]
+    pub max_client_ver: String,
+    /// Maximum allowed clock skew in milliseconds (0 disables check, matching Xray-core).
+    #[serde(default)]
+    pub max_time_diff: u64,
+    #[serde(default)]
+    pub short_ids: Vec<String>,
+}
+
+impl RealitySettings {
+    pub fn decode_private_key(&self) -> Result<[u8; 32]> {
+        let trimmed = self.private_key.trim();
+        let bytes = URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .or_else(|_| STANDARD.decode(trimmed))
+            .context("invalid base64 in realitySettings.privateKey")?;
+        if bytes.len() != 32 {
+            bail!(
+                "realitySettings.privateKey must decode to 32 bytes, got {}",
+                bytes.len()
+            );
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        Ok(out)
+    }
+
+    pub fn decode_short_ids(&self) -> Result<Vec<[u8; 8]>> {
+        if self.short_ids.is_empty() {
+            return Ok(vec![[0u8; 8]]);
+        }
+        let mut out = Vec::with_capacity(self.short_ids.len());
+        for s in &self.short_ids {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                out.push([0u8; 8]);
+                continue;
+            }
+            if trimmed.len() > 16 || trimmed.len() % 2 != 0 {
+                bail!(
+                    "invalid reality shortId '{trimmed}': must be even-length hex up to 16 chars"
+                );
+            }
+            let raw = hex::decode(trimmed)
+                .with_context(|| format!("invalid hex in reality shortId '{trimmed}'"))?;
+            let mut buf = [0u8; 8];
+            buf[..raw.len()].copy_from_slice(&raw);
+            out.push(buf);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WsSettings {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -260,11 +344,17 @@ impl XrayConfig {
                     for c in &settings.clients {
                         Uuid::parse_str(&c.id)
                             .with_context(|| format!("{tag}: invalid client UUID '{}'", c.id))?;
+                        match c.flow.as_str() {
+                            "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => {}
+                            other => bail!(
+                                "{tag}: unsupported VLESS flow '{other}' (supported: '', 'xtls-rprx-vision', 'xtls-rprx-vision-udp443')"
+                            ),
+                        }
                     }
                 }
-                other => bail!(
-                    "{tag}: unsupported inbound protocol '{other}' (currently supported: vless)"
-                ),
+                other => {
+                    bail!("{tag}: unsupported inbound protocol '{other}' (currently supported: vless)")
+                }
             }
 
             if let Some(stream) = &inbound.stream_settings {
@@ -273,11 +363,12 @@ impl XrayConfig {
                     .as_deref()
                     .unwrap_or("tcp")
                     .to_ascii_lowercase();
-                if net != "tcp" && net != "raw" {
+                if net != "tcp" && net != "raw" && net != "ws" && net != "websocket" {
                     bail!(
-                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw)"
+                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw, ws/websocket)"
                     );
                 }
+
                 let sec = stream
                     .security
                     .as_deref()
@@ -293,8 +384,22 @@ impl XrayConfig {
                             bail!("{tag}: tlsSettings.certificates must not be empty");
                         }
                     }
+                    "reality" => {
+                        let reality = stream.reality_settings.as_ref().with_context(|| {
+                            format!("{tag}: security is 'reality' but realitySettings is missing")
+                        })?;
+                        if reality.dest.is_none() {
+                            bail!("{tag}: realitySettings.dest (or target) is required");
+                        }
+                        reality
+                            .decode_private_key()
+                            .with_context(|| format!("{tag}: invalid reality privateKey"))?;
+                        reality
+                            .decode_short_ids()
+                            .with_context(|| format!("{tag}: invalid reality shortIds"))?;
+                    }
                     other => bail!(
-                        "{tag}: unsupported security '{other}' (currently supported: none, tls)"
+                        "{tag}: unsupported security '{other}' (currently supported: none, tls, reality)"
                     ),
                 }
             }
@@ -307,7 +412,9 @@ impl XrayConfig {
                 .unwrap_or_else(|| format!("outbound[{idx}]"));
             let proto = outbound.protocol.to_ascii_lowercase();
             if proto != "freedom" && proto != "blackhole" {
-                bail!("{tag}: unsupported outbound protocol '{proto}' (currently supported: freedom, blackhole)");
+                bail!(
+                    "{tag}: unsupported outbound protocol '{proto}' (currently supported: freedom, blackhole)"
+                );
             }
         }
 

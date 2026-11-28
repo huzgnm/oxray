@@ -1,17 +1,22 @@
 [package]
 name = "oxray"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "High-performance Xray-core compatible VPN/proxy server node rewritten in Rust"
 license = "MPL-2.0"
 repository = "https://github.com/huzgnm/oxray"
-keywords = ["vpn", "proxy", "vless", "xray", "tls"]
+keywords = ["vpn", "proxy", "vless", "xray", "tls", "reality"]
 categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+rand = "0.8"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
@@ -19,9 +24,11 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
+tokio-tungstenite = "0.26"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
 rcgen = "0.13"
