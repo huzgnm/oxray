@@ -230,7 +230,12 @@ impl TrojanHandler {
             }
         };
 
-        let _online_guard = stats.as_ref().and_then(|s| s.track_online(&client.email));
+        let _online_guard = match &stats {
+            Some(s) => {
+                s.try_track_online_with_ip(&client.email, client.level, meta.peer_addr.ip())?
+            }
+            None => None,
+        };
 
         match cmd {
             TrojanCommand::Tcp(orig_dest) => {

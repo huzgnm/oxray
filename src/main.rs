@@ -54,6 +54,8 @@ enum Commands {
         #[arg(short = 'l', long = "length", default_value_t = 32)]
         length: usize,
     },
+    /// Generate a Curve25519 keypair in standard base64 for WireGuard outbounds
+    WgKey,
     /// Query a running oxray node's management API
     Api {
         #[command(subcommand)]
@@ -105,6 +107,12 @@ async fn main() -> Result<()> {
                 "{}",
                 oxray::protocol::shadowsocks::generate_ss2022_psk(length)
             );
+            return Ok(());
+        }
+        Some(Commands::WgKey) => {
+            let (priv_b64, pub_b64) = oxray::outbound::wireguard::generate_wg_keypair();
+            println!("PrivateKey: {priv_b64}");
+            println!("PublicKey: {pub_b64}");
             return Ok(());
         }
         Some(Commands::Api { action }) => match action {

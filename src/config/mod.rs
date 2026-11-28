@@ -69,6 +69,8 @@ pub struct PolicyLevel {
     pub conn_idle: Option<u64>,
     pub uplink_only: Option<u64>,
     pub downlink_only: Option<u64>,
+    pub max_connections: Option<usize>,
+    pub max_ips: Option<usize>,
 }
 
 impl XrayConfig {
@@ -480,8 +482,11 @@ pub struct XhttpSettings {
 pub struct SockoptConfig {
     pub tcp_no_delay: Option<bool>,
     pub tcp_keep_alive_interval: Option<u64>,
+    pub tcp_keep_alive_idle: Option<u64>,
     #[serde(default)]
     pub accept_proxy_protocol: bool,
+    #[serde(default)]
+    pub reuse_port: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -547,12 +552,78 @@ pub struct VlessOutboundUser {
     pub flow: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpOutboundSettings {
+    pub servers: Vec<HttpServerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpServerConfig {
+    pub address: String,
+    pub port: u16,
+    #[serde(default)]
+    pub users: Vec<HttpUserConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpUserConfig {
+    pub user: String,
+    pub pass: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireGuardOutboundSettings {
+    pub secret_key: String,
+    #[serde(default)]
+    pub address: Vec<String>,
+    #[serde(default)]
+    pub peers: Vec<WireGuardPeerConfig>,
+    pub mtu: Option<u16>,
+    #[serde(default)]
+    pub reserved: Vec<u8>,
+    pub domain_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireGuardPeerConfig {
+    pub public_key: String,
+    pub pre_shared_key: Option<String>,
+    pub endpoint: String,
+    #[serde(default, alias = "allowedIPs")]
+    pub allowed_ips: Vec<String>,
+    pub keep_alive: Option<u16>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingConfig {
     pub domain_strategy: Option<String>,
     #[serde(default)]
     pub rules: Vec<RoutingRule>,
+    #[serde(default)]
+    pub balancers: Vec<BalancerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BalancerConfig {
+    pub tag: String,
+    #[serde(default)]
+    pub selector: Vec<String>,
+    pub fallback_tag: Option<String>,
+    pub strategy: Option<BalancerStrategyConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BalancerStrategyConfig {
+    #[serde(rename = "type")]
+    pub strategy_type: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -570,7 +641,9 @@ pub struct RoutingRule {
     pub protocol: Vec<String>,
     pub port: Option<PortRuleSpec>,
     pub network: Option<String>,
+    #[serde(default)]
     pub outbound_tag: String,
+    pub balancer_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -795,16 +868,58 @@ impl XrayConfig {
                     Uuid::parse_str(&user.id)
                         .with_context(|| format!("{tag}: invalid vless outbound user UUID"))?;
                 }
+                "http" => {
+                    let h: HttpOutboundSettings =
+                        serde_json::from_value(outbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid http outbound settings"))?;
+                    if h.servers.is_empty() {
+                        bail!("{tag}: http outbound requires at least one server");
+                    }
+                }
+                "wireguard" => {
+                    let wg: WireGuardOutboundSettings =
+                        serde_json::from_value(outbound.settings.clone())
+                            .with_context(|| {
+                                format!("{tag}: invalid wireguard outbound settings")
+                            })?;
+                    crate::outbound::wireguard::validate_settings(&wg)
+                        .with_context(|| format!("{tag}: invalid wireguard settings"))?;
+                }
                 other => bail!(
-                    "{tag}: unsupported outbound protocol '{other}' (currently supported: freedom, blackhole, socks, vless)"
+                    "{tag}: unsupported outbound protocol '{other}' (currently supported: freedom, blackhole, socks, http, vless, wireguard)"
                 ),
             }
             outbound_tags.insert(tag);
         }
 
         if let Some(routing) = &self.routing {
+            let mut balancer_tags = HashSet::with_capacity(routing.balancers.len());
+            for (idx, bal) in routing.balancers.iter().enumerate() {
+                if bal.tag.trim().is_empty() {
+                    bail!("routing.balancers[{idx}]: tag must not be empty");
+                }
+                if let Some(ref fb) = bal.fallback_tag {
+                    if !fb.is_empty() && !outbound_tags.contains(fb) {
+                        bail!("routing.balancers[{idx}]: unknown fallbackTag '{fb}'");
+                    }
+                }
+                if let Some(ref strat) = bal.strategy {
+                    match strat.strategy_type.to_ascii_lowercase().as_str() {
+                        "random" | "roundrobin" | "leastload" | "leastping" => {}
+                        other => bail!(
+                            "routing.balancers[{idx}]: unsupported strategy '{other}' (supported: random, roundRobin)"
+                        ),
+                    }
+                }
+                balancer_tags.insert(bal.tag.clone());
+            }
+
             for (idx, rule) in routing.rules.iter().enumerate() {
-                if !outbound_tags.contains(&rule.outbound_tag) {
+                if let Some(ref btag) = rule.balancer_tag {
+                    if !balancer_tags.contains(btag) {
+                        bail!("routing.rules[{idx}]: unknown balancerTag '{btag}'");
+                    }
+                } else if !outbound_tags.contains(&rule.outbound_tag) {
                     bail!(
                         "routing.rules[{idx}]: unknown outboundTag '{}'",
                         rule.outbound_tag

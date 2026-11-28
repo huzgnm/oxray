@@ -268,7 +268,12 @@ impl VmessHandler {
             cmd = req.cmd,
             "VMess request options"
         );
-        let _online = stats.as_ref().and_then(|s| s.track_online(&client.email));
+        let _online = match &stats {
+            Some(s) => {
+                s.try_track_online_with_ip(&client.email, client.level, meta.peer_addr.ip())?
+            }
+            None => None,
+        };
 
         if req.opt & VMESS_OPT_AUTH_LENGTH != 0 {
             bail!("VMess AuthenticatedLength option is not supported yet");

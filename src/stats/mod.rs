@@ -1,9 +1,29 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Thread-safe, lock-free-increment traffic statistics & live online connection registry
+use anyhow::{bail, Result};
+
+use crate::config::PolicyConfig;
+
+/// Per-level connection and unique-IP limits configured under `policy.levels.<level>`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LevelLimit {
+    pub max_connections: Option<usize>,
+    pub max_ips: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct IpEntry {
+    active_conns: usize,
+    last_seen_unix: i64,
+}
+
+type OnlineIpMap = Arc<RwLock<HashMap<String, HashMap<IpAddr, IpEntry>>>>;
+
+/// Thread-safe traffic statistics, live online connection & IP registry, and connection/IP limiter
 /// following Xray-core naming conventions:
 /// - `user>>>{email}>>>traffic>>>uplink`
 /// - `user>>>{email}>>>traffic>>>downlink`
@@ -14,17 +34,36 @@ use std::time::Instant;
 pub struct StatsRegistry {
     counters: RwLock<HashMap<String, Arc<AtomicU64>>>,
     online: RwLock<HashMap<String, Arc<AtomicI64>>>,
+    online_ips: OnlineIpMap,
+    level_limits: HashMap<u32, LevelLimit>,
     started_at: Instant,
 }
 
-/// RAII guard that decrements a user's active connection count when dropped.
+/// RAII guard that decrements a user's active connection count and peer-IP entry when dropped.
 pub struct OnlineGuard {
     counter: Arc<AtomicI64>,
+    ip_tracking: Option<(OnlineIpMap, String, IpAddr)>,
 }
 
 impl Drop for OnlineGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::Relaxed);
+        if let Some((ref map_lock, ref email, ip)) = self.ip_tracking {
+            if let Ok(mut guard) = map_lock.write() {
+                if let Some(ip_map) = guard.get_mut(email) {
+                    if let Some(entry) = ip_map.get_mut(&ip) {
+                        if entry.active_conns <= 1 {
+                            ip_map.remove(&ip);
+                        } else {
+                            entry.active_conns -= 1;
+                        }
+                    }
+                    if ip_map.is_empty() {
+                        guard.remove(email);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -36,9 +75,33 @@ impl Default for StatsRegistry {
 
 impl StatsRegistry {
     pub fn new() -> Self {
+        Self::with_policy(None)
+    }
+
+    pub fn with_policy(policy: Option<&PolicyConfig>) -> Self {
+        let mut level_limits = HashMap::new();
+        if let Some(p) = policy {
+            for (k, v) in &p.levels {
+                if let Ok(lvl) = k.parse::<u32>() {
+                    let max_connections = v.max_connections.filter(|&n| n > 0);
+                    let max_ips = v.max_ips.filter(|&n| n > 0);
+                    if max_connections.is_some() || max_ips.is_some() {
+                        level_limits.insert(
+                            lvl,
+                            LevelLimit {
+                                max_connections,
+                                max_ips,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         Self {
             counters: RwLock::new(HashMap::new()),
             online: RwLock::new(HashMap::new()),
+            online_ips: Arc::new(RwLock::new(HashMap::new())),
+            level_limits,
             started_at: Instant::now(),
         }
     }
@@ -47,30 +110,98 @@ impl StatsRegistry {
         self.started_at.elapsed().as_secs().min(u32::MAX as u64) as u32
     }
 
-    /// Marks one active connection for `email` and returns an RAII guard that decrements on drop.
-    pub fn track_online(&self, email: &str) -> Option<OnlineGuard> {
-        if email.is_empty() {
-            return None;
-        }
+    pub fn has_limits(&self) -> bool {
+        !self.level_limits.is_empty()
+    }
+
+    fn get_or_create_online_counter(&self, email: &str) -> Option<Arc<AtomicI64>> {
         let key = format!("user>>>{email}>>>online");
         if let Ok(guard) = self.online.read() {
             if let Some(c) = guard.get(&key) {
-                c.fetch_add(1, Ordering::Relaxed);
-                return Some(OnlineGuard {
-                    counter: Arc::clone(c),
-                });
+                return Some(Arc::clone(c));
             }
         }
         if let Ok(mut guard) = self.online.write() {
             let c = guard
                 .entry(key)
                 .or_insert_with(|| Arc::new(AtomicI64::new(0)));
-            c.fetch_add(1, Ordering::Relaxed);
-            return Some(OnlineGuard {
-                counter: Arc::clone(c),
-            });
+            return Some(Arc::clone(c));
         }
         None
+    }
+
+    /// Marks one active connection for `email` and returns an RAII guard that decrements on drop.
+    pub fn track_online(&self, email: &str) -> Option<OnlineGuard> {
+        if email.is_empty() {
+            return None;
+        }
+        let counter = self.get_or_create_online_counter(email)?;
+        counter.fetch_add(1, Ordering::Relaxed);
+        Some(OnlineGuard {
+            counter,
+            ip_tracking: None,
+        })
+    }
+
+    /// Tracks an active connection for `email` from `peer_ip`, enforcing any configured
+    /// `maxConnections` and `maxIps` limits for `level`.
+    pub fn try_track_online_with_ip(
+        &self,
+        email: &str,
+        level: u32,
+        peer_ip: IpAddr,
+    ) -> Result<Option<OnlineGuard>> {
+        if email.is_empty() {
+            return Ok(None);
+        }
+
+        let limit = self
+            .level_limits
+            .get(&level)
+            .or_else(|| self.level_limits.get(&0))
+            .copied()
+            .unwrap_or_default();
+
+        let Some(counter) = self.get_or_create_online_counter(email) else {
+            return Ok(None);
+        };
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        let mut ip_guard = self
+            .online_ips
+            .write()
+            .map_err(|_| anyhow::anyhow!("online IP map lock poisoned"))?;
+        let user_ips = ip_guard.entry(email.to_string()).or_default();
+
+        if let Some(max_conns) = limit.max_connections {
+            let current_conns: usize = user_ips.values().map(|e| e.active_conns).sum();
+            if current_conns >= max_conns {
+                bail!("user '{email}' exceeded maxConnections limit ({max_conns})");
+            }
+        }
+
+        if let Some(max_ips) = limit.max_ips {
+            if !user_ips.contains_key(&peer_ip) && user_ips.len() >= max_ips {
+                bail!("user '{email}' exceeded maxIps limit ({max_ips})");
+            }
+        }
+
+        let entry = user_ips.entry(peer_ip).or_insert(IpEntry {
+            active_conns: 0,
+            last_seen_unix: now_unix,
+        });
+        entry.active_conns += 1;
+        entry.last_seen_unix = now_unix;
+        counter.fetch_add(1, Ordering::Relaxed);
+
+        Ok(Some(OnlineGuard {
+            counter,
+            ip_tracking: Some((Arc::clone(&self.online_ips), email.to_string(), peer_ip)),
+        }))
     }
 
     /// Returns the live online count for a metric name (`user>>>{email}>>>online`).
@@ -80,6 +211,27 @@ impl StatsRegistry {
             .ok()
             .and_then(|g| g.get(name).map(|c| c.load(Ordering::Relaxed).max(0)))
             .unwrap_or(0)
+    }
+
+    /// Returns active peer IPs and their last-seen Unix timestamps for `name`
+    /// (accepts either `user>>>{email}>>>online` or bare `{email}`).
+    pub fn get_online_ip_list(&self, name: &str) -> Vec<(String, i64)> {
+        let email = name
+            .strip_prefix("user>>>")
+            .and_then(|s| s.strip_suffix(">>>online"))
+            .unwrap_or(name);
+        let Ok(guard) = self.online_ips.read() else {
+            return Vec::new();
+        };
+        let Some(ip_map) = guard.get(email) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, i64)> = ip_map
+            .iter()
+            .map(|(ip, entry)| (ip.to_string(), entry.last_seen_unix))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     pub fn add(&self, name: &str, delta: u64) {
@@ -309,6 +461,8 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PolicyLevel;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn stats_record_query_reset_and_online_guard() {
@@ -334,5 +488,53 @@ mod tests {
             assert_eq!(stats.get_online("user>>>alice@oxray.dev>>>online"), 2);
         }
         assert_eq!(stats.get_online("user>>>alice@oxray.dev>>>online"), 0);
+    }
+
+    #[test]
+    fn online_ip_tracking_and_limits() {
+        let mut policy = PolicyConfig::default();
+        policy.levels.insert(
+            "0".into(),
+            PolicyLevel {
+                max_connections: Some(2),
+                max_ips: Some(1),
+                ..Default::default()
+            },
+        );
+        let stats = StatsRegistry::with_policy(Some(&policy));
+        let ip1 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+        let g1 = stats
+            .try_track_online_with_ip("bob@oxray.dev", 0, ip1)
+            .unwrap()
+            .unwrap();
+        // Second IP rejected by max_ips=1
+        assert!(stats
+            .try_track_online_with_ip("bob@oxray.dev", 0, ip2)
+            .is_err());
+        // Same IP allowed up to max_connections=2
+        let g2 = stats
+            .try_track_online_with_ip("bob@oxray.dev", 0, ip1)
+            .unwrap()
+            .unwrap();
+        // Third connection rejected by max_connections=2
+        assert!(stats
+            .try_track_online_with_ip("bob@oxray.dev", 0, ip1)
+            .is_err());
+
+        let ips = stats.get_online_ip_list("user>>>bob@oxray.dev>>>online");
+        assert_eq!(ips.len(), 1);
+        assert_eq!(ips[0].0, "10.0.0.1");
+
+        drop(g1);
+        drop(g2);
+        assert!(stats
+            .get_online_ip_list("user>>>bob@oxray.dev>>>online")
+            .is_empty());
+        // Now ip2 is accepted
+        assert!(stats
+            .try_track_online_with_ip("bob@oxray.dev", 0, ip2)
+            .is_ok());
     }
 }

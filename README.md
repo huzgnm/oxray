@@ -4,7 +4,7 @@ A VPN/proxy server node written in Rust that reads Xray-core `config.json` files
 
 The goal is a single static binary with predictable memory use and no garbage-collector pauses, aimed at running many users per node behind panels such as 3x-ui, Marzban and XrayR.
 
-> Status: early development. Tested locally against the official Xray-core 26.11.9 client (chrome fingerprint): REALITY + Vision, TLS + Vision, WebSocket, gRPC (including multi mode), HTTPUpgrade (including early data), XHTTP (`auto`, `packet-up`, `stream-up`, `stream-one`), VMess AEAD (every `security` value, TCP and UDP), Trojan, Shadowsocks 2022 TCP and UDP single- and multi-user, `chacha20-poly1305` TCP, UDP over XUDP, TCP over Mux, fallbacks, and chaining through a VLESS + TLS or SOCKS5 upstream, including 32 MB transfers and parallel connections. Users can be added and removed through the official `xray api` tool, and per-user stats are live over gRPC. It has not been load-tested on real networks, tried with sing-box or other clients, or audited, so do not rely on it for production traffic yet.
+> Status: early development. Tested locally against the official Xray-core 26.11.9 client (chrome fingerprint): REALITY + Vision, TLS + Vision, WebSocket, gRPC (including multi mode), HTTPUpgrade (including early data), XHTTP (`auto`, `packet-up`, `stream-up`, `stream-one`), VMess AEAD (every `security` value, TCP and UDP), Trojan, Shadowsocks 2022 TCP and UDP single- and multi-user, `chacha20-poly1305` TCP, UDP over XUDP, TCP over Mux, fallbacks, chaining through a VLESS + TLS, SOCKS5 or HTTP upstream, and the WireGuard outbound against Xray's WireGuard inbound (TCP, UDP over XUDP, transfers across the 2-minute rekey), including 32 MB transfers and parallel connections. Users can be added and removed through the official `xray api` tool, and per-user stats are live over gRPC. It has not been load-tested on real networks, tried with sing-box or other clients, or audited, so do not rely on it for production traffic yet.
 
 ## What works today
 
@@ -20,10 +20,11 @@ The goal is a single static binary with predictable memory use and no garbage-co
 | Security | TLS 1.2 / 1.3 via rustls, several certificates picked by SNI (exact and wildcard), PEM file or inline, ALPN; reloaded on `SIGHUP` without restarting; REALITY (`serverNames`, `shortIds`, `maxTimeDiff`, client version bounds, unauthenticated traffic forwarded to `dest`) |
 | Sniffing | TLS SNI, HTTP `Host`, BitTorrent (`destOverride`, `routeOnly`); not applied to Vision connections |
 | DNS | Built-in resolver: `hosts`, UDP, DoH, TTL cache; used by `domainStrategy` `IPIfNonMatch` / `IPOnDemand` and by `freedom` `UseIP*` |
-| Outbounds | `freedom` (domainStrategy, redirect, `sendThrough`), `blackhole`, `vless` over TCP/TLS and `socks` (SOCKS5 with user/pass) for chaining |
-| Routing | `domainStrategy` (`AsIs`, `IPIfNonMatch`, `IPOnDemand`), `inboundTag`, `domain` (plain, `full:`, `domain:`, `keyword:`, `regexp:`, `geosite:*`, `geosite:*@attr`, `ext:`), `ip` (IP, CIDR, `geoip:*`, `ext:`), `protocol` (`http`, `tls`, `bittorrent`), `port`, `network`. Rules are compiled to hash sets and sorted ranges: a decision takes well under a microsecond even with `geosite:cn` and `geoip:cn` |
+| Outbounds | `freedom` (domainStrategy, redirect, `sendThrough`), `blackhole`, `wireguard` (userspace WireGuard, WARP `reserved` bytes, TCP and UDP), `vless` over TCP/TLS, `socks` (SOCKS5 with user/pass) and `http` (CONNECT with basic auth) for chaining |
+| Routing | balancers via `balancerTag` (`random`, `roundRobin`; `leastPing` and `leastLoad` currently behave like `roundRobin`); `domainStrategy` (`AsIs`, `IPIfNonMatch`, `IPOnDemand`), `inboundTag`, `domain` (plain, `full:`, `domain:`, `keyword:`, `regexp:`, `geosite:*`, `geosite:*@attr`, `ext:`), `ip` (IP, CIDR, `geoip:*`, `ext:`), `protocol` (`http`, `tls`, `bittorrent`), `port`, `network`. Rules are compiled to hash sets and sorted ranges: a decision takes well under a microsecond even with `geosite:cn` and `geoip:cn` |
 | Logs, stats and API | `log.access` in Xray's format; Xray counter names (`user>>>email>>>traffic>>>uplink`, ...), counted live as bytes flow, online counts; gRPC `StatsService` (`GetStats`, `QueryStats`, `GetSysStats`, `GetStatsOnline`) and `HandlerService` (`AlterInbound` add/remove for VLESS, Trojan, Shadowsocks 2022, `GetInboundUsers`, `GetInboundUsersCount`); REST `/api/v1/...` |
-| Timeouts and ports | `policy.levels.0.handshake` / `connIdle` (defaults 4s handshake, 300s TCP idle, 60s UDP idle); port ranges (`"10000-10010"`, `"8443,9443"`) |
+| Limits | `policy.levels.<n>.maxConnections` and `maxIps` per user (an oxray extension; Xray-core has no such fields), online IP lists over gRPC |
+| Timeouts and ports | `policy.levels.0.handshake` / `connIdle` (defaults 4s handshake, 300s TCP idle, 60s UDP idle); `sockopt` (`tcpNoDelay`, keep-alive, `reusePort`); port ranges (`"10000-10010"`, `"8443,9443"`) |
 | Config | JSON with `//`, `/* */` and `#` comments |
 | Deploy | [Dockerfile](Dockerfile), systemd unit [deploy/oxray.service](deploy/oxray.service) |
 
@@ -35,7 +36,7 @@ Anything oxray cannot handle yet is rejected by `oxray test` with a clear error 
 - XTLS Vision over WebSocket, gRPC or other non-raw transports (Xray does not support this either)
 - VMess `AuthenticatedLength` option and legacy (non-AEAD, `alterId` > 0) VMess; Shadowsocks 2022 UDP and multi-user for `2022-blake3-chacha20-poly1305`
 - XUDP session reuse across connections (global ID is read but not used)
-- DNS over TLS and DNS routing rules; `IPIfNonMatch` is applied to TCP connections, not per UDP packet; UDP through the `vless` and `socks` outbounds
+- DNS over TLS and DNS routing rules; `IPIfNonMatch` is applied to TCP connections, not per UDP packet; UDP through the `vless`, `socks` and `http` outbounds
 
 ## Build
 
@@ -81,6 +82,7 @@ Integration tests start a real node and drive it like a client would:
 - `tests/phase3_e2e.rs`: Trojan TCP/UDP/fallback, Shadowsocks 2022, sniffing with regexp routing, user add/remove through the API, gRPC `StatsService`
 - `tests/phase3_fixes_e2e.rs`: Shadowsocks 2022 multi-user, replay rejection and 60 KB chunks; stats visible while a connection is open; Trojan UDP to several destinations
 - `tests/phase4_e2e.rs`: gRPC and HTTPUpgrade transports, PROXY protocol v2, multi-certificate SNI, BitTorrent blocking, geodata routing, `HandlerService` for VLESS and Shadowsocks 2022
+- `tests/phase7_e2e.rs`: WireGuard outbound against a mock WARP peer (TCP, UDP, XUDP), Shadowsocks 2022 multi-user cross-checked with an independent client encoder, connection and IP limits, balancers, HTTP outbound
 - `tests/phase6_e2e.rs`: VMess AEAD including the options real clients send, AuthID replay, access log, DNS `IPIfNonMatch`, TLS hot reload
 - `tests/phase5_e2e.rs` and `tests/phase5_fixes_e2e.rs`: XHTTP (including POST-before-GET and stream-up), Mux, chaining through VLESS + TLS and SOCKS5, Shadowsocks 2022 chacha20 and UDP with replay rejection
 
@@ -88,7 +90,7 @@ Integration tests start a real node and drive it like a client would:
 
 1. Core node: VLESS, TCP/TLS, freedom/blackhole, basic routing (done)
 2. Anti-censorship: REALITY, XTLS Vision, WebSocket, gRPC, HTTPUpgrade, XHTTP (done); REALITY handshake mimicry
-3. Operations: VMess, Trojan, Shadowsocks 2022, built-in DNS, access log, TLS hot reload, sniffing, live stats, gRPC `StatsService` and `HandlerService`, GeoIP/GeoSite (done)
+3. Operations: WireGuard/WARP outbound, balancers, per-user limits, VMess, Trojan, Shadowsocks 2022, built-in DNS, access log, TLS hot reload, sniffing, live stats, gRPC `StatsService` and `HandlerService`, GeoIP/GeoSite (done)
 
 ## License
 

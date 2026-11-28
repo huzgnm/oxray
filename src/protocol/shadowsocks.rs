@@ -182,6 +182,7 @@ fn eih_cipher_block(
 struct SsUser {
     psk: Vec<u8>,
     email: String,
+    level: u32,
 }
 
 /// Derives a Shadowsocks 2022 session subkey using BLAKE3 key derivation.
@@ -304,6 +305,8 @@ pub struct ShadowsocksHandler {
     /// Single-user PSK, or the iPSK that protects identity headers in multi-user mode.
     psk: Vec<u8>,
     email: String,
+    /// `level` of the single user (multi-user levels live in `users`).
+    level: u32,
     multi_user: bool,
     users: RwLock<HashMap<[u8; 16], SsUser>>,
     sniffing: SniffingConfig,
@@ -328,7 +331,14 @@ impl ShadowsocksHandler {
                 .email
                 .clone()
                 .unwrap_or_else(|| hex::encode(psk_hash(&upsk)));
-            users.insert(psk_hash(&upsk), SsUser { psk: upsk, email });
+            users.insert(
+                psk_hash(&upsk),
+                SsUser {
+                    psk: upsk,
+                    email,
+                    level: c.level,
+                },
+            );
         }
         let udp_enabled = settings
             .network
@@ -342,6 +352,7 @@ impl ShadowsocksHandler {
             cipher,
             psk,
             email,
+            level: settings.level,
             multi_user: !settings.clients.is_empty(),
             users: RwLock::new(users),
             sniffing,
@@ -355,7 +366,7 @@ impl ShadowsocksHandler {
     }
 
     /// Adds a user at runtime (management API). Only valid in multi-user mode.
-    pub fn add_user(&self, password_b64: &str, email: String) -> Result<()> {
+    pub fn add_user(&self, password_b64: &str, email: String, level: u32) -> Result<()> {
         if !self.multi_user {
             bail!(
                 "inbound '{}' is single-user; configure `clients` to add users",
@@ -370,7 +381,14 @@ impl ShadowsocksHandler {
         if users.values().any(|u| u.email == email) {
             bail!("user '{email}' already exists");
         }
-        users.insert(psk_hash(&upsk), SsUser { psk: upsk, email });
+        users.insert(
+            psk_hash(&upsk),
+            SsUser {
+                psk: upsk,
+                email,
+                level,
+            },
+        );
         Ok(())
     }
 
@@ -624,7 +642,7 @@ impl ShadowsocksHandler {
             let mut client_salt = vec![0u8; key_len];
             stream.read_exact(&mut client_salt).await?;
 
-            let (user_psk, user_email) = if self.multi_user {
+            let (user_psk, user_email, user_level) = if self.multi_user {
                 let mut eih = [0u8; SS2022_EIH_LEN];
                 stream.read_exact(&mut eih).await?;
                 eih_cipher_block(self.cipher, &self.psk, &client_salt, &mut eih, false);
@@ -635,9 +653,9 @@ impl ShadowsocksHandler {
                 let user = users
                     .get(&eih)
                     .ok_or_else(|| anyhow!("Shadowsocks 2022 identity header matches no user"))?;
-                (user.psk.clone(), user.email.clone())
+                (user.psk.clone(), user.email.clone(), user.level)
             } else {
-                (self.psk.clone(), self.email.clone())
+                (self.psk.clone(), self.email.clone(), self.level)
             };
 
             let read_key = derive_ss2022_subkey(self.cipher, &user_psk, &client_salt);
@@ -697,6 +715,7 @@ impl ShadowsocksHandler {
                 initial_payload,
                 user_psk,
                 user_email,
+                user_level,
             ))
         })
         .await;
@@ -715,8 +734,12 @@ impl ShadowsocksHandler {
             initial_payload,
             user_psk,
             user_email,
+            user_level,
         ) = handshake?;
-        let _online = stats.as_ref().and_then(|s| s.track_online(&user_email));
+        let _online = match &stats {
+            Some(s) => s.try_track_online_with_ip(&user_email, user_level, meta.peer_addr.ip())?,
+            None => None,
+        };
 
         let sniffed = if self.sniffing.enabled && !initial_payload.is_empty() {
             sniff_bytes(&initial_payload, &self.sniffing.dest_override)
@@ -1102,6 +1125,68 @@ fn encode_handshake(
     wire.extend_from_slice(&fixed);
     wire.extend_from_slice(&var_plain);
     Ok((wire, salt, key, 2))
+}
+
+/// Name used by the Phase 7 tests; same as [`encode_ss2022_client_handshake_eih`].
+pub fn encode_ss2022_eih_client_handshake(
+    cipher: Ss2022Cipher,
+    server_psk: &[u8],
+    user_psk: &[u8],
+    dest: &Destination,
+    initial_payload: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, LessSafeKey, u64)> {
+    encode_ss2022_client_handshake_eih(cipher, server_psk, user_psk, dest, initial_payload)
+}
+
+/// Encodes a SIP022 multi-user EIH AES-GCM client UDP packet.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ss2022_eih_udp_packet(
+    cipher: Ss2022Cipher,
+    server_psk: &[u8],
+    user_psk: &[u8],
+    session_id: u64,
+    packet_id: u64,
+    addr: &Destination,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let mut sep_hdr = [0u8; 16];
+    sep_hdr[0..8].copy_from_slice(&session_id.to_be_bytes());
+    sep_hdr[8..16].copy_from_slice(&packet_id.to_be_bytes());
+    let nonce_bytes: [u8; 12] = sep_hdr[4..16].try_into().unwrap();
+
+    let mut eih = psk_hash(user_psk);
+    for (b, s) in eih.iter_mut().zip(sep_hdr.iter()) {
+        *b ^= *s;
+    }
+    aes_ecb_encrypt_block(cipher, server_psk, &mut eih)?;
+
+    let subkey = derive_ss2022_subkey(cipher, user_psk, &sep_hdr[0..8]);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let mut body = Vec::with_capacity(32 + payload.len() + SS2022_TAG_LEN);
+    body.push(SS2022_TYPE_CLIENT);
+    body.extend_from_slice(&now.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&crate::protocol::trojan::encode_socks5_addr(addr));
+    body.extend_from_slice(payload);
+
+    subkey
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            &mut body,
+        )
+        .map_err(|_| anyhow!("SS2022 EIH UDP seal failed"))?;
+
+    aes_ecb_encrypt_block(cipher, server_psk, &mut sep_hdr)?;
+    let mut out = Vec::with_capacity(32 + body.len());
+    out.extend_from_slice(&sep_hdr);
+    out.extend_from_slice(&eih);
+    out.extend_from_slice(&body);
+    Ok(out)
 }
 
 pub async fn read_ss2022_server_response<R: AsyncRead + Unpin>(

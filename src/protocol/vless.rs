@@ -263,7 +263,12 @@ impl VlessHandler {
             }
             other => bail!("unsupported VLESS flow '{other}'"),
         };
-        let _online_guard = stats.as_ref().and_then(|s| s.track_online(&client.email));
+        let _online_guard = match &stats {
+            Some(s) => {
+                s.try_track_online_with_ip(&client.email, client.level, meta.peer_addr.ip())?
+            }
+            None => None,
+        };
 
         match header.command {
             VlessCommand::Tcp(orig_dest) => {
@@ -640,7 +645,7 @@ fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
 async fn relay_vless_udp<S>(
     stream: S,
     version: u8,
-    udp_socket: tokio::net::UdpSocket,
+    udp_socket: crate::outbound::OutboundUdp,
     target_addr: std::net::SocketAddr,
     counter: TrafficCounter,
 ) -> Result<(u64, u64)>
@@ -913,7 +918,7 @@ mod tests {
         let relay = tokio::spawn(relay_vless_udp(
             server_side,
             0,
-            relay_sock,
+            crate::outbound::OutboundUdp::Direct(relay_sock),
             target_addr,
             TrafficCounter::default(),
         ));
