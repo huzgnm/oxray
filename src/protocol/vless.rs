@@ -238,7 +238,12 @@ impl VlessHandler {
         };
 
         let use_vision = matches!(header.flow.as_str(), FLOW_VISION | FLOW_VISION_UDP443);
-        let _online_guard = stats.as_ref().and_then(|s| s.track_online(&client.email));
+        let _online_guard = match &stats {
+            Some(s) => {
+                s.try_track_online_with_ip(&client.email, client.level, meta.peer_addr.ip())?
+            }
+            None => None,
+        };
 
         match header.command {
             VlessCommand::Tcp(orig_dest) => {
@@ -577,7 +582,7 @@ fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
 async fn relay_vless_udp<S>(
     stream: S,
     version: u8,
-    udp_socket: tokio::net::UdpSocket,
+    udp_socket: crate::outbound::OutboundUdp,
     target_addr: std::net::SocketAddr,
 ) -> Result<(u64, u64)>
 where
@@ -844,7 +849,12 @@ mod tests {
         let relay_addr = relay_sock.local_addr().unwrap();
 
         let (mut client, server_side) = tokio::io::duplex(4096);
-        let relay = tokio::spawn(relay_vless_udp(server_side, 0, relay_sock, target_addr));
+        let relay = tokio::spawn(relay_vless_udp(
+            server_side,
+            0,
+            crate::outbound::OutboundUdp::Direct(relay_sock),
+            target_addr,
+        ));
 
         client.write_all(&[0x00]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;

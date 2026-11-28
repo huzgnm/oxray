@@ -173,6 +173,22 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
                 }),
             )
         }
+        (Method::GET, p) if p.starts_with("/api/v1/stats/online-ips/") => {
+            let email = &p["/api/v1/stats/online-ips/".len()..];
+            let ips: serde_json::Map<String, serde_json::Value> = ctx
+                .stats
+                .get_online_ip_list(email)
+                .into_iter()
+                .map(|(ip, ts)| (ip, serde_json::Value::from(ts)))
+                .collect();
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "email": email,
+                    "ips": ips,
+                }),
+            )
+        }
         (Method::GET, "/api/v1/inbounds") => {
             let list: Vec<serde_json::Value> = ctx
                 .inbounds
@@ -182,7 +198,7 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
                         InboundProtocol::Vless(h) => h.list_user_emails(),
                         InboundProtocol::Trojan(h) => h.list_user_emails(),
                         InboundProtocol::Vmess(h) => h.list_user_emails(),
-                        InboundProtocol::Shadowsocks(_) => vec![],
+                        InboundProtocol::Shadowsocks(h) => h.list_user_emails(),
                     };
                     serde_json::json!({
                         "tag": tag,
@@ -333,10 +349,24 @@ async fn handle_add_user(req: Request<Incoming>, tag: &str, ctx: &ApiContext) ->
                 &serde_json::json!({ "status": "added", "inbound": tag, "email": payload.email }),
             )
         }
-        InboundProtocol::Shadowsocks(_) => json_response(
-            StatusCode::BAD_REQUEST,
-            &serde_json::json!({ "error": "dynamic multi-user add is not supported on Shadowsocks inbound" }),
-        ),
+        InboundProtocol::Shadowsocks(h) => {
+            let Some(password) = payload.password else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": "Shadowsocks 2022 user requires 'password' (base64 PSK)" }),
+                );
+            };
+            if let Err(e) = h.add_user(&password, payload.email.clone(), payload.level) {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": e.to_string() }),
+                );
+            }
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "status": "added", "inbound": tag, "email": payload.email }),
+            )
+        }
     }
 }
 
@@ -352,7 +382,7 @@ fn handle_remove_user(tag: &str, email: &str, ctx: &ApiContext) -> Response<ApiB
         InboundProtocol::Vless(h) => h.remove_user_by_email(email),
         InboundProtocol::Trojan(h) => h.remove_user_by_email(email),
         InboundProtocol::Vmess(h) => h.remove_user_by_email(email),
-        InboundProtocol::Shadowsocks(_) => false,
+        InboundProtocol::Shadowsocks(h) => h.remove_user_by_email(email),
     };
 
     if removed {
@@ -409,6 +439,19 @@ async fn handle_grpc_stats(
             let stat_pb = encode_stat(&name, val);
             let mut resp = Vec::new();
             encode_pb_bytes(1, &stat_pb, &mut resp);
+            grpc_response(&resp, 0)
+        }
+        "/xray.app.stats.command.StatsService/GetStatsOnlineIpList" => {
+            let (name, _reset) = decode_name_reset_request(msg);
+            let ips = ctx.stats.get_online_ip_list(&name);
+            let mut resp = Vec::new();
+            encode_pb_bytes(1, name.as_bytes(), &mut resp);
+            for (ip, ts) in ips {
+                let mut entry = Vec::with_capacity(ip.len() + 16);
+                encode_pb_bytes(1, ip.as_bytes(), &mut entry);
+                encode_pb_varint_field(2, ts as u64, &mut entry);
+                encode_pb_bytes(2, &entry, &mut resp);
+            }
             grpc_response(&resp, 0)
         }
         "/xray.app.stats.command.StatsService/QueryStats" => {
@@ -491,7 +534,16 @@ async fn handle_grpc_handler(
                         }
                         grpc_response(&[], 0)
                     }
-                    InboundProtocol::Shadowsocks(_) => grpc_response(&[], 12),
+                    InboundProtocol::Shadowsocks(h) => {
+                        if !acc_type.contains("shadowsocks") {
+                            return grpc_response(&[], 3);
+                        }
+                        let password = decode_first_string(acc_val);
+                        if h.add_user(&password, email, level).is_err() {
+                            return grpc_response(&[], 3);
+                        }
+                        grpc_response(&[], 0)
+                    }
                 }
             } else if op_type.ends_with("RemoveUserOperation") {
                 let email = decode_first_string(op_val);
@@ -499,7 +551,7 @@ async fn handle_grpc_handler(
                     InboundProtocol::Vless(h) => h.remove_user_by_email(&email),
                     InboundProtocol::Trojan(h) => h.remove_user_by_email(&email),
                     InboundProtocol::Vmess(h) => h.remove_user_by_email(&email),
-                    InboundProtocol::Shadowsocks(_) => false,
+                    InboundProtocol::Shadowsocks(h) => h.remove_user_by_email(&email),
                 };
                 if removed {
                     grpc_response(&[], 0)
@@ -519,7 +571,7 @@ async fn handle_grpc_handler(
                 InboundProtocol::Vless(h) => h.list_user_emails().len() as u64,
                 InboundProtocol::Trojan(h) => h.list_user_emails().len() as u64,
                 InboundProtocol::Vmess(h) => h.list_user_emails().len() as u64,
-                InboundProtocol::Shadowsocks(_) => 1,
+                InboundProtocol::Shadowsocks(h) => h.list_user_emails().len() as u64,
             };
             let mut resp = Vec::new();
             encode_pb_varint_field(1, count, &mut resp);
@@ -534,7 +586,7 @@ async fn handle_grpc_handler(
                 InboundProtocol::Vless(h) => h.list_user_emails(),
                 InboundProtocol::Trojan(h) => h.list_user_emails(),
                 InboundProtocol::Vmess(h) => h.list_user_emails(),
-                InboundProtocol::Shadowsocks(_) => vec![],
+                InboundProtocol::Shadowsocks(h) => h.list_user_emails(),
             };
             let mut resp = Vec::new();
             for email in emails {
@@ -662,6 +714,67 @@ pub fn encode_get_inbound_users_count_request(inbound_tag: &str) -> Vec<u8> {
     let mut req = Vec::new();
     encode_pb_bytes(1, inbound_tag.as_bytes(), &mut req);
     req
+}
+
+pub fn encode_alter_inbound_add_ss2022(
+    inbound_tag: &str,
+    email: &str,
+    password_b64: &str,
+) -> Vec<u8> {
+    let mut acct = Vec::new();
+    encode_pb_bytes(1, password_b64.as_bytes(), &mut acct);
+    let typed_acct = encode_typed_message("xray.proxy.shadowsocks_2022.Account", &acct);
+
+    let mut user = Vec::new();
+    encode_pb_bytes(2, email.as_bytes(), &mut user);
+    encode_pb_bytes(3, &typed_acct, &mut user);
+
+    let mut op = Vec::new();
+    encode_pb_bytes(1, &user, &mut op);
+    let typed_op = encode_typed_message("xray.app.proxyman.command.AddUserOperation", &op);
+
+    let mut req = Vec::new();
+    encode_pb_bytes(1, inbound_tag.as_bytes(), &mut req);
+    encode_pb_bytes(2, &typed_op, &mut req);
+    req
+}
+
+pub fn decode_online_ip_list_response(mut buf: &[u8]) -> (String, Vec<(String, i64)>) {
+    let mut name = String::new();
+    let mut ips = Vec::new();
+    while !buf.is_empty() {
+        let Some((tag, n)) = decode_varint(buf) else {
+            break;
+        };
+        buf = &buf[n..];
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        if wire == 2 {
+            let Some((len, ln)) = decode_varint(buf) else {
+                break;
+            };
+            buf = &buf[ln..];
+            let len = len as usize;
+            if buf.len() < len {
+                break;
+            }
+            let slice = &buf[..len];
+            buf = &buf[len..];
+            if field == 1 {
+                name = String::from_utf8_lossy(slice).into_owned();
+            } else if field == 2 {
+                ips.push(decode_stat(slice));
+            }
+        } else if wire == 0 {
+            let Some((_, vn)) = decode_varint(buf) else {
+                break;
+            };
+            buf = &buf[vn..];
+        } else {
+            break;
+        }
+    }
+    (name, ips)
 }
 
 pub fn decode_single_varint_field1(mut buf: &[u8]) -> Option<u64> {

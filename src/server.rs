@@ -5,16 +5,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 
 use crate::api::{ApiContext, BoundApiServer};
 use crate::config::{
-    InboundConfig, ShadowsocksInboundSettings, TrojanInboundSettings, VlessInboundSettings,
-    VmessInboundSettings, XrayConfig,
+    InboundConfig, ShadowsocksInboundSettings, SockoptConfig, TrojanInboundSettings,
+    VlessInboundSettings, VmessInboundSettings, XrayConfig,
 };
 use crate::net::access_log::AccessLogger;
 use crate::net::dns::DnsResolver;
+use crate::outbound::apply_tcp_sockopt;
 use crate::protocol::shadowsocks::ShadowsocksHandler;
 use crate::protocol::trojan::TrojanHandler;
 use crate::protocol::vless::VlessHandler;
@@ -73,7 +75,7 @@ struct BoundInbound {
     security: SecurityLayer,
     transport: TransportLayer,
     handler: InboundProtocol,
-    tcp_nodelay: bool,
+    sockopt: Option<SockoptConfig>,
     accept_proxy_protocol: bool,
 }
 
@@ -91,9 +93,14 @@ impl Server {
 
         let handshake_timeout = config.handshake_timeout();
         let router = Arc::new(Router::build(&config.outbounds, config.routing.as_ref())?);
-        let stats_enabled = config.stats.is_some() || config.api.is_some();
+        let policy_has_limits = config.policy.as_ref().is_some_and(|p| {
+            p.levels.values().any(|l| {
+                l.max_connections.is_some_and(|n| n > 0) || l.max_ips.is_some_and(|n| n > 0)
+            })
+        });
+        let stats_enabled = config.stats.is_some() || config.api.is_some() || policy_has_limits;
         let stats = if stats_enabled {
-            Some(Arc::new(StatsRegistry::new()))
+            Some(Arc::new(StatsRegistry::with_policy(config.policy.as_ref())))
         } else {
             None
         };
@@ -294,9 +301,7 @@ impl Server {
                                 }
                             };
 
-                            if inbound.tcp_nodelay {
-                                let _ = tcp_stream.set_nodelay(true);
-                            }
+                            apply_tcp_sockopt(&tcp_stream, inbound.sockopt.as_ref());
 
                             let security = inbound.security.clone();
                             let transport = inbound.transport.clone();
@@ -523,17 +528,15 @@ async fn bind_inbound_ports(cfg: &InboundConfig, idx: usize) -> Result<Vec<Bound
 
     let mut security = SecurityLayer::None;
     let mut transport = TransportLayer::Tcp;
-    let mut tcp_nodelay = true;
+    let mut sockopt_cfg: Option<SockoptConfig> = None;
     let mut accept_proxy_protocol = false;
 
     if let Some(stream) = &cfg.stream_settings {
         if let Some(sockopt) = &stream.sockopt {
-            if let Some(nd) = sockopt.tcp_no_delay {
-                tcp_nodelay = nd;
-            }
             if sockopt.accept_proxy_protocol {
                 accept_proxy_protocol = true;
             }
+            sockopt_cfg = Some(sockopt.clone());
         }
         if stream
             .tcp_settings
@@ -607,10 +610,11 @@ async fn bind_inbound_ports(cfg: &InboundConfig, idx: usize) -> Result<Vec<Bound
         }
     }
 
+    let reuse_port = sockopt_cfg.as_ref().is_some_and(|s| s.reuse_port);
     let mut out = Vec::with_capacity(ports.len());
     for port in ports {
         let bind_addr = SocketAddr::new(listen_ip, port);
-        let listener = TcpListener::bind(bind_addr)
+        let listener = bind_tcp_listener(bind_addr, reuse_port)
             .await
             .with_context(|| format!("{tag}: failed to bind {bind_addr}"))?;
         let local_addr = listener.local_addr()?;
@@ -636,12 +640,32 @@ async fn bind_inbound_ports(cfg: &InboundConfig, idx: usize) -> Result<Vec<Bound
             security: security.clone(),
             transport: transport.clone(),
             handler: handler.clone(),
-            tcp_nodelay,
+            sockopt: sockopt_cfg.clone(),
             accept_proxy_protocol,
         });
     }
 
     Ok(out)
+}
+
+async fn bind_tcp_listener(bind_addr: SocketAddr, reuse_port: bool) -> Result<TcpListener> {
+    if !reuse_port {
+        return Ok(TcpListener::bind(bind_addr).await?);
+    }
+    let domain = if bind_addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    sock.set_reuse_port(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind_addr.into())?;
+    sock.listen(1024)?;
+    let std_listener: std::net::TcpListener = sock.into();
+    Ok(TcpListener::from_std(std_listener)?)
 }
 
 async fn shutdown_signal() {

@@ -2,12 +2,14 @@ pub mod geodata;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
+use rand::Rng;
 use regex::Regex;
 
-use crate::config::{OutboundConfig, PortRuleSpec, RoutingConfig, RoutingRule};
+use crate::config::{BalancerConfig, OutboundConfig, PortRuleSpec, RoutingConfig, RoutingRule};
 use crate::net::addr::{Address, Destination, Network};
 use crate::outbound::{address_matches_ip_rule, Outbound};
 use crate::router::geodata::{
@@ -21,12 +23,74 @@ pub enum RoutingDomainStrategy {
     IpOnDemand,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BalancerStrategy {
+    Random,
+    RoundRobin,
+}
+
+#[derive(Debug)]
+struct CompiledBalancer {
+    candidates: Vec<String>,
+    fallback: Option<String>,
+    strategy: BalancerStrategy,
+    rr_cursor: AtomicUsize,
+}
+
+impl CompiledBalancer {
+    fn from_config(cfg: &BalancerConfig, ordered_tags: &[String]) -> Self {
+        let mut candidates = Vec::new();
+        for tag in ordered_tags {
+            if cfg.selector.iter().any(|pfx| tag.starts_with(pfx)) {
+                candidates.push(tag.clone());
+            }
+        }
+        let strategy = match cfg
+            .strategy
+            .as_ref()
+            .map(|s| s.strategy_type.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("roundrobin") | Some("leastload") | Some("leastping") => {
+                BalancerStrategy::RoundRobin
+            }
+            _ => BalancerStrategy::Random,
+        };
+        Self {
+            candidates,
+            fallback: cfg.fallback_tag.clone().filter(|s| !s.is_empty()),
+            strategy,
+            rr_cursor: AtomicUsize::new(0),
+        }
+    }
+
+    fn pick(&self) -> Option<&str> {
+        if self.candidates.is_empty() {
+            return self.fallback.as_deref();
+        }
+        let idx = match self.strategy {
+            BalancerStrategy::Random => rand::thread_rng().gen_range(0..self.candidates.len()),
+            BalancerStrategy::RoundRobin => {
+                self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.candidates.len()
+            }
+        };
+        Some(&self.candidates[idx])
+    }
+}
+
 #[derive(Debug)]
 pub struct Router {
     outbounds: HashMap<String, Arc<Outbound>>,
+    balancers: HashMap<String, CompiledBalancer>,
     default_outbound: Arc<Outbound>,
     rules: Vec<CompiledRule>,
     domain_strategy: RoutingDomainStrategy,
+}
+
+#[derive(Debug)]
+enum RuleTarget {
+    Outbound(String),
+    Balancer(String),
 }
 
 #[derive(Debug)]
@@ -37,7 +101,7 @@ struct CompiledRule {
     protocols: Vec<String>,
     ports: Vec<(u16, u16)>,
     networks: Vec<Network>,
-    outbound_tag: String,
+    target: RuleTarget,
 }
 
 #[derive(Debug)]
@@ -155,6 +219,7 @@ impl Router {
         }
 
         let mut outbounds = HashMap::new();
+        let mut ordered_tags = Vec::with_capacity(outbound_cfgs.len());
         let mut default_outbound: Option<Arc<Outbound>> = None;
 
         for (idx, cfg) in outbound_cfgs.iter().enumerate() {
@@ -162,13 +227,26 @@ impl Router {
             if default_outbound.is_none() {
                 default_outbound = Some(Arc::clone(&ob));
             }
+            ordered_tags.push(ob.tag().to_string());
             outbounds.insert(ob.tag().to_string(), ob);
         }
 
+        let mut balancers = HashMap::new();
         let mut rules = Vec::new();
         if let Some(rcfg) = routing {
+            for b in &rcfg.balancers {
+                balancers.insert(
+                    b.tag.clone(),
+                    CompiledBalancer::from_config(b, &ordered_tags),
+                );
+            }
             for r in &rcfg.rules {
-                if !outbounds.contains_key(&r.outbound_tag) {
+                let valid = if let Some(ref btag) = r.balancer_tag {
+                    balancers.contains_key(btag)
+                } else {
+                    outbounds.contains_key(&r.outbound_tag)
+                };
+                if !valid {
                     continue;
                 }
                 rules.push(compile_rule(r)?);
@@ -188,11 +266,23 @@ impl Router {
 
         Ok(Self {
             outbounds,
+            balancers,
             default_outbound: default_outbound
                 .ok_or_else(|| anyhow!("missing default outbound"))?,
             rules,
             domain_strategy,
         })
+    }
+
+    fn resolve_target(&self, target: &RuleTarget) -> Option<Arc<Outbound>> {
+        match target {
+            RuleTarget::Outbound(tag) => self.outbounds.get(tag).cloned(),
+            RuleTarget::Balancer(btag) => {
+                let bal = self.balancers.get(btag)?;
+                let chosen = bal.pick()?;
+                self.outbounds.get(chosen).cloned()
+            }
+        }
     }
 
     pub fn route(&self, inbound_tag: &str, dest: &Destination) -> Arc<Outbound> {
@@ -207,8 +297,8 @@ impl Router {
     ) -> Arc<Outbound> {
         for rule in &self.rules {
             if rule.matches(inbound_tag, dest, sniffed_protocol) {
-                if let Some(ob) = self.outbounds.get(&rule.outbound_tag) {
-                    return Arc::clone(ob);
+                if let Some(ob) = self.resolve_target(&rule.target) {
+                    return ob;
                 }
             }
         }
@@ -226,8 +316,8 @@ impl Router {
         // First pass: evaluate rules directly against original destination
         for rule in &self.rules {
             if rule.matches(inbound_tag, dest, sniffed_protocol) {
-                if let Some(ob) = self.outbounds.get(&rule.outbound_tag) {
-                    return Arc::clone(ob);
+                if let Some(ob) = self.resolve_target(&rule.target) {
+                    return ob;
                 }
             }
         }
@@ -264,8 +354,8 @@ impl Router {
                         if !rule.ips.is_empty()
                             && rule.matches(inbound_tag, &ip_dest, sniffed_protocol)
                         {
-                            if let Some(ob) = self.outbounds.get(&rule.outbound_tag) {
-                                return Arc::clone(ob);
+                            if let Some(ob) = self.resolve_target(&rule.target) {
+                                return ob;
                             }
                         }
                     }
@@ -455,6 +545,12 @@ fn compile_rule(rule: &RoutingRule) -> Result<CompiledRule> {
         }
     }
 
+    let target = if let Some(ref btag) = rule.balancer_tag {
+        RuleTarget::Balancer(btag.clone())
+    } else {
+        RuleTarget::Outbound(rule.outbound_tag.clone())
+    };
+
     Ok(CompiledRule {
         inbound_tags: rule.inbound_tag.clone(),
         domains,
@@ -462,7 +558,7 @@ fn compile_rule(rule: &RoutingRule) -> Result<CompiledRule> {
         protocols,
         ports,
         networks,
-        outbound_tag: rule.outbound_tag.clone(),
+        target,
     })
 }
 

@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use anyhow::{anyhow, bail, Context as _, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
@@ -18,17 +20,22 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
-use crate::config::{SocksOutboundSettings, StreamSettings, VlessOutboundSettings};
+use crate::config::{
+    HttpOutboundSettings, SocksOutboundSettings, StreamSettings, VlessOutboundSettings,
+};
 use crate::net::addr::Destination;
+use crate::outbound::wireguard::WgTcpStream;
 use crate::protocol::trojan::encode_socks5_addr;
 use crate::protocol::vless::{encode_request_header, VlessCommand};
 use crate::transport::tls::ensure_crypto_provider;
 
-/// Unified outbound TCP stream supporting direct TCP, TLS-wrapped VLESS, and SOCKS5 relays.
+/// Unified outbound TCP stream supporting direct TCP, TLS-wrapped relays, SOCKS5/HTTP, and WireGuard.
 pub enum OutboundStream {
     Direct(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
     VlessPlain(VlessClientStream<TcpStream>),
     VlessTls(Box<VlessClientStream<TlsStream<TcpStream>>>),
+    WireGuard(WgTcpStream),
 }
 
 impl AsyncRead for OutboundStream {
@@ -39,8 +46,10 @@ impl AsyncRead for OutboundStream {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             OutboundStream::Direct(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_read(cx, buf),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::WireGuard(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -53,24 +62,30 @@ impl AsyncWrite for OutboundStream {
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
             OutboundStream::Direct(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_write(cx, buf),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::WireGuard(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             OutboundStream::Direct(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::Tls(s) => Pin::new(s).poll_flush(cx),
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_flush(cx),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::WireGuard(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
             OutboundStream::Direct(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_shutdown(cx),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::WireGuard(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -453,4 +468,160 @@ impl VlessOutbound {
             Ok(OutboundStream::VlessPlain(VlessClientStream::new(tcp)))
         }
     }
+}
+
+// ---------- HTTP CONNECT Outbound ----------
+
+#[derive(Clone)]
+pub struct HttpOutbound {
+    pub tag: String,
+    pub server_addr: String,
+    pub server_port: u16,
+    pub auth_header: Option<String>,
+    pub tls: Option<(TlsConnector, String)>,
+}
+
+impl std::fmt::Debug for HttpOutbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpOutbound")
+            .field("tag", &self.tag)
+            .field("server_addr", &self.server_addr)
+            .field("server_port", &self.server_port)
+            .field("auth", &self.auth_header.is_some())
+            .field("tls", &self.tls.as_ref().map(|(_, sni)| sni))
+            .finish()
+    }
+}
+
+impl HttpOutbound {
+    pub fn from_config(
+        tag: String,
+        settings: HttpOutboundSettings,
+        stream_settings: Option<&StreamSettings>,
+    ) -> Result<Self> {
+        let srv = settings
+            .servers
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("{tag}: http outbound requires at least one server"))?;
+        let auth_header = srv.users.into_iter().next().map(|u| {
+            let creds = format!("{}:{}", u.user, u.pass);
+            format!("Basic {}", STANDARD.encode(creds.as_bytes()))
+        });
+        let tls = build_optional_outbound_tls(&srv.address, stream_settings)?;
+        Ok(Self {
+            tag,
+            server_addr: srv.address,
+            server_port: srv.port,
+            auth_header,
+            tls,
+        })
+    }
+
+    pub async fn dial_tcp(&self, dest: &Destination) -> Result<OutboundStream> {
+        let tcp = TcpStream::connect((self.server_addr.as_str(), self.server_port))
+            .await
+            .with_context(|| {
+                format!(
+                    "{}: failed to connect to HTTP proxy {}:{}",
+                    self.tag, self.server_addr, self.server_port
+                )
+            })?;
+        let _ = tcp.set_nodelay(true);
+
+        let authority = dest.to_connect_string();
+        let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+        if let Some(ref auth) = self.auth_header {
+            req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
+        req.push_str("\r\n");
+
+        if let Some((ref connector, ref sni_str)) = self.tls {
+            let sni = ServerName::try_from(sni_str.clone())
+                .map_err(|_| anyhow!("{}: invalid TLS serverName '{sni_str}'", self.tag))?;
+            let mut tls_stream = connector.connect(sni, tcp).await?;
+            send_http_connect(&mut tls_stream, &req, &self.tag).await?;
+            Ok(OutboundStream::Tls(Box::new(tls_stream)))
+        } else {
+            let mut tcp = tcp;
+            send_http_connect(&mut tcp, &req, &self.tag).await?;
+            Ok(OutboundStream::Direct(tcp))
+        }
+    }
+}
+
+async fn send_http_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    req: &str,
+    tag: &str,
+) -> Result<()> {
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut resp = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while resp.len() < 8192 {
+        let n = stream.read(&mut byte).await?;
+        if n == 0 {
+            bail!("{tag}: EOF reading HTTP CONNECT response");
+        }
+        resp.push(byte[0]);
+        if resp.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let header_str = std::str::from_utf8(&resp)
+        .with_context(|| format!("{tag}: non-UTF-8 HTTP CONNECT response"))?;
+    let status_line = header_str.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        bail!("{tag}: HTTP CONNECT rejected: '{status_line}'");
+    }
+    Ok(())
+}
+
+fn build_optional_outbound_tls(
+    default_host: &str,
+    stream_settings: Option<&StreamSettings>,
+) -> Result<Option<(TlsConnector, String)>> {
+    let Some(ss) = stream_settings else {
+        return Ok(None);
+    };
+    let sec = ss
+        .security
+        .as_deref()
+        .unwrap_or("none")
+        .to_ascii_lowercase();
+    if sec != "tls" {
+        return Ok(None);
+    }
+    ensure_crypto_provider();
+    let tls_cfg = ss.tls_settings.as_ref();
+    let sni = tls_cfg
+        .and_then(|t| t.server_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_host.to_string());
+    let allow_insecure = tls_cfg.is_some_and(|t| t.allow_insecure);
+
+    let mut client_cfg = if allow_insecure {
+        ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
+            .with_no_client_auth()
+    } else {
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    };
+    if let Some(t) = tls_cfg {
+        if !t.alpn.is_empty() {
+            client_cfg.alpn_protocols = t.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
+        }
+    }
+    Ok(Some((TlsConnector::from(Arc::new(client_cfg)), sni)))
 }

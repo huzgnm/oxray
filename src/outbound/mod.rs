@@ -1,22 +1,78 @@
 pub mod proxy;
+pub mod wireguard;
 
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use crate::config::{
-    FreedomSettings, OutboundConfig, SocksOutboundSettings, VlessOutboundSettings,
+    FreedomSettings, HttpOutboundSettings, OutboundConfig, SockoptConfig, SocksOutboundSettings,
+    VlessOutboundSettings, WireGuardOutboundSettings,
 };
 use crate::net::addr::{Address, Destination};
-use crate::outbound::proxy::{OutboundStream, SocksOutbound, VlessOutbound};
+use crate::outbound::proxy::{HttpOutbound, OutboundStream, SocksOutbound, VlessOutbound};
+use crate::outbound::wireguard::{WgUdpSocket, WireGuardOutbound};
+
+/// Applies `sockopt` (`tcpNoDelay`, `tcpKeepAliveIdle`, `tcpKeepAliveInterval`) to a connected `TcpStream`.
+pub fn apply_tcp_sockopt(stream: &TcpStream, sockopt: Option<&SockoptConfig>) {
+    let nodelay = sockopt.and_then(|s| s.tcp_no_delay).unwrap_or(true);
+    let _ = stream.set_nodelay(nodelay);
+
+    let Some(opt) = sockopt else {
+        return;
+    };
+    let idle = opt.tcp_keep_alive_idle.filter(|&v| v > 0);
+    let interval = opt.tcp_keep_alive_interval.filter(|&v| v > 0);
+    if idle.is_some() || interval.is_some() {
+        let mut ka = TcpKeepalive::new();
+        if let Some(t) = idle {
+            ka = ka.with_time(Duration::from_secs(t));
+        } else if let Some(i) = interval {
+            ka = ka.with_time(Duration::from_secs(i));
+        }
+        #[cfg(not(target_os = "openbsd"))]
+        if let Some(i) = interval {
+            ka = ka.with_interval(Duration::from_secs(i));
+        }
+        let sock_ref = SockRef::from(stream);
+        let _ = sock_ref.set_tcp_keepalive(&ka);
+    }
+}
+
+/// Unified outbound UDP socket supporting direct OS UDP sockets and userspace WireGuard UDP.
+pub enum OutboundUdp {
+    Direct(UdpSocket),
+    WireGuard(WgUdpSocket),
+}
+
+impl OutboundUdp {
+    pub async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            OutboundUdp::Direct(s) => s.send(buf).await,
+            OutboundUdp::WireGuard(s) => s.send(buf).await,
+        }
+    }
+
+    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            OutboundUdp::Direct(s) => s.recv(buf).await,
+            OutboundUdp::WireGuard(s) => s.recv(buf).await,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Outbound {
     Freedom(FreedomOutbound),
     Blackhole { tag: String },
     Socks(SocksOutbound),
+    Http(HttpOutbound),
     Vless(VlessOutbound),
+    WireGuard(WireGuardOutbound),
 }
 
 #[derive(Debug, Clone)]
@@ -25,6 +81,7 @@ pub struct FreedomOutbound {
     pub domain_strategy: DomainStrategy,
     pub redirect: Option<String>,
     pub send_through: Option<IpAddr>,
+    pub sockopt: Option<SockoptConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +105,8 @@ impl Outbound {
             ),
             _ => None,
         };
+
+        let sockopt = cfg.stream_settings.as_ref().and_then(|s| s.sockopt.clone());
 
         match cfg.protocol.to_ascii_lowercase().as_str() {
             "freedom" => {
@@ -74,6 +133,7 @@ impl Outbound {
                     domain_strategy: strategy,
                     redirect: settings.redirect,
                     send_through,
+                    sockopt,
                 }))
             }
             "blackhole" => Ok(Outbound::Blackhole { tag }),
@@ -82,6 +142,16 @@ impl Outbound {
                     .with_context(|| format!("{tag}: invalid socks outbound settings"))?;
                 Ok(Outbound::Socks(SocksOutbound::from_config(tag, settings)?))
             }
+            "http" => {
+                let settings: HttpOutboundSettings =
+                    serde_json::from_value(cfg.settings.clone())
+                        .with_context(|| format!("{tag}: invalid http outbound settings"))?;
+                Ok(Outbound::Http(HttpOutbound::from_config(
+                    tag,
+                    settings,
+                    cfg.stream_settings.as_ref(),
+                )?))
+            }
             "vless" => {
                 let settings: VlessOutboundSettings = serde_json::from_value(cfg.settings.clone())
                     .with_context(|| format!("{tag}: invalid vless outbound settings"))?;
@@ -89,6 +159,14 @@ impl Outbound {
                     tag,
                     settings,
                     cfg.stream_settings.as_ref(),
+                )?))
+            }
+            "wireguard" => {
+                let settings: WireGuardOutboundSettings =
+                    serde_json::from_value(cfg.settings.clone())
+                        .with_context(|| format!("{tag}: invalid wireguard outbound settings"))?;
+                Ok(Outbound::WireGuard(WireGuardOutbound::from_config(
+                    tag, settings,
                 )?))
             }
             other => bail!("{tag}: unsupported outbound protocol '{other}'"),
@@ -100,7 +178,9 @@ impl Outbound {
             Outbound::Freedom(f) => &f.tag,
             Outbound::Blackhole { tag } => tag,
             Outbound::Socks(s) => &s.tag,
+            Outbound::Http(h) => &h.tag,
             Outbound::Vless(v) => &v.tag,
+            Outbound::WireGuard(w) => &w.tag,
         }
     }
 
@@ -111,21 +191,33 @@ impl Outbound {
             }
             Outbound::Freedom(f) => Ok(OutboundStream::Direct(f.dial_tcp(dest).await?)),
             Outbound::Socks(s) => s.dial_tcp(dest).await,
+            Outbound::Http(h) => h.dial_tcp(dest).await,
             Outbound::Vless(v) => v.dial_tcp(dest).await,
+            Outbound::WireGuard(w) => Ok(OutboundStream::WireGuard(w.dial_tcp(dest).await?)),
         }
     }
 
-    pub async fn dial_udp(&self, dest: &Destination) -> Result<(UdpSocket, SocketAddr)> {
+    pub async fn dial_udp(&self, dest: &Destination) -> Result<(OutboundUdp, SocketAddr)> {
         match self {
             Outbound::Blackhole { tag } => {
                 bail!("UDP session to {dest} blocked by blackhole outbound '{tag}'")
             }
-            Outbound::Freedom(f) => f.dial_udp(dest).await,
+            Outbound::Freedom(f) => {
+                let (sock, target) = f.dial_udp(dest).await?;
+                Ok((OutboundUdp::Direct(sock), target))
+            }
+            Outbound::WireGuard(w) => {
+                let (sock, target) = w.dial_udp(dest).await?;
+                Ok((OutboundUdp::WireGuard(sock), target))
+            }
             Outbound::Socks(s) => {
                 bail!(
                     "UDP relay over SOCKS5 outbound '{}' is not supported yet",
                     s.tag
                 )
+            }
+            Outbound::Http(h) => {
+                bail!("UDP relay over HTTP outbound '{}' is not supported", h.tag)
             }
             Outbound::Vless(v) => {
                 bail!(
@@ -199,7 +291,7 @@ impl FreedomOutbound {
 
             match connect_res {
                 Ok(stream) => {
-                    let _ = stream.set_nodelay(true);
+                    apply_tcp_sockopt(&stream, self.sockopt.as_ref());
                     return Ok(stream);
                 }
                 Err(e) => last_err = Some(e),
