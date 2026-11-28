@@ -1,0 +1,21 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime configs & TLS certificates (keep example configs tracked)
+config.json
+*.pem
+*.key
+*.crt
+*.cer
+
+# Logs
+*.log
+
+# OS & Editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
