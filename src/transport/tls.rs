@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Cursor};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -11,6 +11,38 @@ use rustls::{ServerConfig, SupportedProtocolVersion};
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::{TlsCertificateConfig, TlsSettings};
+
+/// Hot-reloadable wrapper around `TlsAcceptor` so `SIGHUP` (or programmatic reload)
+/// refreshes certificate/key files from disk without closing listeners or dropping active sessions.
+#[derive(Clone)]
+pub struct ReloadableTlsAcceptor {
+    settings: TlsSettings,
+    current: Arc<RwLock<TlsAcceptor>>,
+}
+
+impl ReloadableTlsAcceptor {
+    pub fn new(settings: TlsSettings) -> Result<Self> {
+        let acceptor = build_tls_acceptor(&settings)?;
+        Ok(Self {
+            settings,
+            current: Arc::new(RwLock::new(acceptor)),
+        })
+    }
+
+    pub fn current(&self) -> TlsAcceptor {
+        self.current.read().expect("TLS acceptor lock").clone()
+    }
+
+    pub fn reload(&self) -> Result<()> {
+        let fresh = build_tls_acceptor(&self.settings)?;
+        let mut guard = self
+            .current
+            .write()
+            .map_err(|_| anyhow!("TLS acceptor write lock poisoned"))?;
+        *guard = fresh;
+        Ok(())
+    }
+}
 
 /// Installs the `ring` crypto provider for rustls once per process.
 pub fn ensure_crypto_provider() {

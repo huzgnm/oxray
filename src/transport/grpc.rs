@@ -18,9 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf};
 use tokio::sync::mpsc;
 
 use crate::config::GrpcSettings;
-use crate::protocol::InboundProtocol;
-use crate::router::Router;
-use crate::stats::StatsRegistry;
+use crate::protocol::{InboundProtocol, SessionServices};
 use crate::transport::ConnectionMeta;
 
 #[derive(Debug, Clone)]
@@ -54,8 +52,7 @@ impl GrpcAcceptor {
         stream: S,
         meta: ConnectionMeta,
         handler: InboundProtocol,
-        router: Arc<Router>,
-        stats: Option<Arc<StatsRegistry>>,
+        services: SessionServices,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -65,12 +62,11 @@ impl GrpcAcceptor {
             let acceptor = Arc::clone(&self);
             let meta = meta.clone();
             let handler = handler.clone();
-            let router = Arc::clone(&router);
-            let stats = stats.clone();
+            let services = services.clone();
             async move {
                 Ok::<_, Infallible>(
                     acceptor
-                        .handle_http2_stream(req, meta, handler, router, stats)
+                        .handle_http2_stream(req, meta, handler, services)
                         .await,
                 )
             }
@@ -86,8 +82,7 @@ impl GrpcAcceptor {
         req: Request<Incoming>,
         meta: ConnectionMeta,
         handler: InboundProtocol,
-        router: Arc<Router>,
-        stats: Option<Arc<StatsRegistry>>,
+        services: SessionServices,
     ) -> Response<GrpcResponseBody> {
         let path = req.uri().path();
         if req.method() != Method::POST || (path != self.tun_path && path != self.tun_multi_path) {
@@ -102,10 +97,7 @@ impl GrpcAcceptor {
 
         // Spawn the underlying proxy protocol handler on this logical gRPC stream
         tokio::spawn(async move {
-            if let Err(e) = handler
-                .handle_connection(app_stream, meta, router, stats)
-                .await
-            {
+            if let Err(e) = handler.handle_connection(app_stream, meta, services).await {
                 tracing::debug!(error = %e, "gRPC tunnel stream ended with error");
             }
         });

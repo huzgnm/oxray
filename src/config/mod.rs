@@ -16,6 +16,7 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub struct XrayConfig {
     pub log: Option<LogConfig>,
+    pub dns: Option<DnsConfig>,
     pub stats: Option<serde_json::Value>,
     pub api: Option<ApiConfig>,
     pub policy: Option<PolicyConfig>,
@@ -24,6 +25,34 @@ pub struct XrayConfig {
     #[serde(default)]
     pub outbounds: Vec<OutboundConfig>,
     pub routing: Option<RoutingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsConfig {
+    #[serde(default)]
+    pub hosts: HashMap<String, HostSpec>,
+    #[serde(default)]
+    pub servers: Vec<DnsServerSpec>,
+    pub query_strategy: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum HostSpec {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum DnsServerSpec {
+    Address(String),
+    Object {
+        address: String,
+        #[serde(default)]
+        port: Option<u16>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -220,6 +249,24 @@ pub struct ShadowsocksInboundSettings {
     #[serde(default)]
     pub level: u32,
     pub network: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmessInboundSettings {
+    #[serde(default)]
+    pub clients: Vec<VmessClientConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VmessClientConfig {
+    pub id: String,
+    #[serde(default)]
+    pub alter_id: u16,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub level: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -611,9 +658,27 @@ impl XrayConfig {
                     crate::protocol::shadowsocks::validate_settings(&settings)
                         .with_context(|| format!("{tag}: invalid shadowsocks 2022 settings"))?;
                 }
+                "vmess" => {
+                    let settings: VmessInboundSettings =
+                        serde_json::from_value(inbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid vmess settings"))?;
+                    if settings.clients.is_empty() {
+                        bail!("{tag}: vmess inbound must have at least one client");
+                    }
+                    for c in &settings.clients {
+                        Uuid::parse_str(&c.id)
+                            .with_context(|| format!("{tag}: invalid vmess UUID '{}'", c.id))?;
+                        if c.alter_id != 0 {
+                            bail!(
+                                "{tag}: legacy VMess alterId={} is unsupported (only AEAD alterId=0 is supported)",
+                                c.alter_id
+                            );
+                        }
+                    }
+                }
                 "dokodemo-door" if api_tag == Some(tag.as_str()) => {}
                 other => bail!(
-                    "{tag}: unsupported inbound protocol '{other}' (currently supported: vless, trojan, shadowsocks)"
+                    "{tag}: unsupported inbound protocol '{other}' (currently supported: vless, vmess, trojan, shadowsocks)"
                 ),
             }
 

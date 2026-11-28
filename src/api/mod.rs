@@ -181,6 +181,7 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
                     let users = match proto {
                         InboundProtocol::Vless(h) => h.list_user_emails(),
                         InboundProtocol::Trojan(h) => h.list_user_emails(),
+                        InboundProtocol::Vmess(h) => h.list_user_emails(),
                         InboundProtocol::Shadowsocks(_) => vec![],
                     };
                     serde_json::json!({
@@ -305,6 +306,33 @@ async fn handle_add_user(req: Request<Incoming>, tag: &str, ctx: &ApiContext) ->
                 &serde_json::json!({ "status": "added", "inbound": tag, "email": payload.email }),
             )
         }
+        InboundProtocol::Vmess(h) => {
+            let Some(id_str) = payload.id else {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &serde_json::json!({ "error": "VMess user requires 'id' (UUID)" }),
+                );
+            };
+            let uuid = match Uuid::parse_str(&id_str) {
+                Ok(u) => u,
+                Err(e) => {
+                    return json_response(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({ "error": format!("invalid UUID: {e}") }),
+                    );
+                }
+            };
+            if let Err(e) = h.add_user(uuid, payload.email.clone(), payload.level) {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &serde_json::json!({ "error": e.to_string() }),
+                );
+            }
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "status": "added", "inbound": tag, "email": payload.email }),
+            )
+        }
         InboundProtocol::Shadowsocks(_) => json_response(
             StatusCode::BAD_REQUEST,
             &serde_json::json!({ "error": "dynamic multi-user add is not supported on Shadowsocks inbound" }),
@@ -323,6 +351,7 @@ fn handle_remove_user(tag: &str, email: &str, ctx: &ApiContext) -> Response<ApiB
     let removed = match proto {
         InboundProtocol::Vless(h) => h.remove_user_by_email(email),
         InboundProtocol::Trojan(h) => h.remove_user_by_email(email),
+        InboundProtocol::Vmess(h) => h.remove_user_by_email(email),
         InboundProtocol::Shadowsocks(_) => false,
     };
 
@@ -449,6 +478,19 @@ async fn handle_grpc_handler(
                         }
                         grpc_response(&[], 0)
                     }
+                    InboundProtocol::Vmess(h) => {
+                        if !acc_type.contains("vmess") {
+                            return grpc_response(&[], 3);
+                        }
+                        let id_str = decode_first_string(acc_val);
+                        let Ok(uuid) = Uuid::parse_str(&id_str) else {
+                            return grpc_response(&[], 3);
+                        };
+                        if h.add_user(uuid, email, level).is_err() {
+                            return grpc_response(&[], 13);
+                        }
+                        grpc_response(&[], 0)
+                    }
                     InboundProtocol::Shadowsocks(_) => grpc_response(&[], 12),
                 }
             } else if op_type.ends_with("RemoveUserOperation") {
@@ -456,6 +498,7 @@ async fn handle_grpc_handler(
                 let removed = match proto {
                     InboundProtocol::Vless(h) => h.remove_user_by_email(&email),
                     InboundProtocol::Trojan(h) => h.remove_user_by_email(&email),
+                    InboundProtocol::Vmess(h) => h.remove_user_by_email(&email),
                     InboundProtocol::Shadowsocks(_) => false,
                 };
                 if removed {
@@ -475,6 +518,7 @@ async fn handle_grpc_handler(
             let count = match proto {
                 InboundProtocol::Vless(h) => h.list_user_emails().len() as u64,
                 InboundProtocol::Trojan(h) => h.list_user_emails().len() as u64,
+                InboundProtocol::Vmess(h) => h.list_user_emails().len() as u64,
                 InboundProtocol::Shadowsocks(_) => 1,
             };
             let mut resp = Vec::new();
@@ -489,6 +533,7 @@ async fn handle_grpc_handler(
             let emails = match proto {
                 InboundProtocol::Vless(h) => h.list_user_emails(),
                 InboundProtocol::Trojan(h) => h.list_user_emails(),
+                InboundProtocol::Vmess(h) => h.list_user_emails(),
                 InboundProtocol::Shadowsocks(_) => vec![],
             };
             let mut resp = Vec::new();

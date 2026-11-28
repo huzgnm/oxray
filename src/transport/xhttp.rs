@@ -21,9 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf};
 use tokio::sync::mpsc;
 
 use crate::config::XhttpSettings;
-use crate::protocol::InboundProtocol;
-use crate::router::Router;
-use crate::stats::StatsRegistry;
+use crate::protocol::{InboundProtocol, SessionServices};
 use crate::transport::ConnectionMeta;
 
 const MAX_BUFFERED_OUT_OF_ORDER: usize = 64;
@@ -77,8 +75,7 @@ impl XhttpAcceptor {
         stream: S,
         meta: ConnectionMeta,
         handler: InboundProtocol,
-        router: Arc<Router>,
-        stats: Option<Arc<StatsRegistry>>,
+        services: SessionServices,
     ) where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -88,14 +85,9 @@ impl XhttpAcceptor {
             let acceptor = Arc::clone(&self);
             let meta = meta.clone();
             let handler = handler.clone();
-            let router = Arc::clone(&router);
-            let stats = stats.clone();
+            let services = services.clone();
             async move {
-                Ok::<_, Infallible>(
-                    acceptor
-                        .handle_request(req, meta, handler, router, stats)
-                        .await,
-                )
+                Ok::<_, Infallible>(acceptor.handle_request(req, meta, handler, services).await)
             }
         });
 
@@ -109,8 +101,7 @@ impl XhttpAcceptor {
         req: Request<Incoming>,
         meta: ConnectionMeta,
         handler: InboundProtocol,
-        router: Arc<Router>,
-        stats: Option<Arc<StatsRegistry>>,
+        services: SessionServices,
     ) -> Response<XhttpBody> {
         if let Some(ref want_host) = self.expected_host {
             let host_got = req
@@ -130,19 +121,13 @@ impl XhttpAcceptor {
         let req_path = req.uri().path().to_string();
         let method = req.method().clone();
 
-        // Match exact base_path -> stream-one mode (POST /{base_path})
         if method == Method::POST
             && (req_path == self.base_path
                 || (self.base_path != "/" && req_path == format!("{}/", self.base_path)))
         {
-            return self
-                .handle_stream_one(req, meta, handler, router, stats)
-                .await;
+            return self.handle_stream_one(req, meta, handler, services).await;
         }
 
-        // Extract subpath after base_path for packet-up mode:
-        // GET  /{base_path}/{session_id}
-        // POST /{base_path}/{session_id}/{seq}
         let subpath = if self.base_path == "/" {
             req_path.strip_prefix('/').unwrap_or("")
         } else {
@@ -156,7 +141,7 @@ impl XhttpAcceptor {
         let segments: Vec<&str> = subpath.split('/').filter(|s| !s.is_empty()).collect();
         match (method, segments.as_slice()) {
             (Method::GET, [session_id]) => {
-                self.handle_packet_up_get(session_id, meta, handler, router, stats)
+                self.handle_packet_up_get(session_id, meta, handler, services)
                     .await
             }
             (Method::POST, [session_id, seq_str]) => {
@@ -174,17 +159,13 @@ impl XhttpAcceptor {
         req: Request<Incoming>,
         meta: ConnectionMeta,
         handler: InboundProtocol,
-        router: Arc<Router>,
-        stats: Option<Arc<StatsRegistry>>,
+        services: SessionServices,
     ) -> Response<XhttpBody> {
         let (app_stream, bridge_stream) = tokio::io::duplex(65536);
         let (bridge_read, mut bridge_write) = tokio::io::split(bridge_stream);
 
         tokio::spawn(async move {
-            if let Err(e) = handler
-                .handle_connection(app_stream, meta, router, stats)
-                .await
-            {
+            if let Err(e) = handler.handle_connection(app_stream, meta, services).await {
                 tracing::debug!(error = %e, "XHTTP stream-one session ended");
             }
         });
@@ -212,8 +193,7 @@ impl XhttpAcceptor {
         session_id: &str,
         meta: ConnectionMeta,
         handler: InboundProtocol,
-        router: Arc<Router>,
-        stats: Option<Arc<StatsRegistry>>,
+        services: SessionServices,
     ) -> Response<XhttpBody> {
         let (app_stream, bridge_stream) = tokio::io::duplex(65536);
         let (bridge_read, mut bridge_write) = tokio::io::split(bridge_stream);
@@ -229,7 +209,6 @@ impl XhttpAcceptor {
             map.insert(session_id.to_string(), Arc::clone(&session));
         }
 
-        // Pump ordered uplink packets into bridge_write
         let sid_owned = session_id.to_string();
         let acceptor_cleanup = Arc::clone(&self);
         tokio::spawn(async move {
@@ -248,10 +227,7 @@ impl XhttpAcceptor {
         });
 
         tokio::spawn(async move {
-            if let Err(e) = handler
-                .handle_connection(app_stream, meta, router, stats)
-                .await
-            {
+            if let Err(e) = handler.handle_connection(app_stream, meta, services).await {
                 tracing::debug!(error = %e, "XHTTP packet-up session ended");
             }
         });

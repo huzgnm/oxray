@@ -14,11 +14,19 @@ use crate::router::geodata::{
     load_geoip_cidrs, load_geosite_domains, resolve_asset_path, GeoSiteDomain,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingDomainStrategy {
+    AsIs,
+    IpIfNonMatch,
+    IpOnDemand,
+}
+
 #[derive(Debug)]
 pub struct Router {
     outbounds: HashMap<String, Arc<Outbound>>,
     default_outbound: Arc<Outbound>,
     rules: Vec<CompiledRule>,
+    domain_strategy: RoutingDomainStrategy,
 }
 
 #[derive(Debug)]
@@ -167,11 +175,23 @@ impl Router {
             }
         }
 
+        let domain_strategy = match routing
+            .and_then(|r| r.domain_strategy.as_deref())
+            .unwrap_or("AsIs")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "ipifnonmatch" => RoutingDomainStrategy::IpIfNonMatch,
+            "ipondemand" => RoutingDomainStrategy::IpOnDemand,
+            _ => RoutingDomainStrategy::AsIs,
+        };
+
         Ok(Self {
             outbounds,
             default_outbound: default_outbound
                 .ok_or_else(|| anyhow!("missing default outbound"))?,
             rules,
+            domain_strategy,
         })
     }
 
@@ -192,6 +212,67 @@ impl Router {
                 }
             }
         }
+        Arc::clone(&self.default_outbound)
+    }
+
+    /// Async routing supporting `domainStrategy: "IPIfNonMatch"` and `"IPOnDemand"` via `dns`.
+    pub async fn route_async(
+        &self,
+        inbound_tag: &str,
+        dest: &Destination,
+        sniffed_protocol: Option<&str>,
+        dns: Option<&crate::net::dns::DnsResolver>,
+    ) -> Arc<Outbound> {
+        // First pass: evaluate rules directly against original destination
+        for rule in &self.rules {
+            if rule.matches(inbound_tag, dest, sniffed_protocol) {
+                if let Some(ob) = self.outbounds.get(&rule.outbound_tag) {
+                    return Arc::clone(ob);
+                }
+            }
+        }
+
+        // Second pass for IPIfNonMatch / IPOnDemand: resolve domain to IP(s) and re-evaluate IP rules
+        if matches!(
+            self.domain_strategy,
+            RoutingDomainStrategy::IpIfNonMatch | RoutingDomainStrategy::IpOnDemand
+        ) {
+            if let Address::Domain(ref domain) = dest.address {
+                let resolved_ips: Vec<IpAddr> = if let Some(resolver) = dns {
+                    resolver.resolve(domain).await.unwrap_or_default()
+                } else {
+                    tokio::net::lookup_host((domain.as_str(), dest.port))
+                        .await
+                        .map(|it| it.map(|sa| sa.ip()).collect())
+                        .unwrap_or_default()
+                };
+
+                for ip in resolved_ips {
+                    let ip_addr = match ip {
+                        IpAddr::V4(v4) => Address::Ipv4(v4),
+                        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                            Some(v4) => Address::Ipv4(v4),
+                            None => Address::Ipv6(v6),
+                        },
+                    };
+                    let ip_dest = Destination {
+                        address: ip_addr,
+                        port: dest.port,
+                        network: dest.network,
+                    };
+                    for rule in &self.rules {
+                        if !rule.ips.is_empty()
+                            && rule.matches(inbound_tag, &ip_dest, sniffed_protocol)
+                        {
+                            if let Some(ob) = self.outbounds.get(&rule.outbound_tag) {
+                                return Arc::clone(ob);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Arc::clone(&self.default_outbound)
     }
 }

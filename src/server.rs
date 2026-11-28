@@ -7,24 +7,26 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
-use tokio_rustls::TlsAcceptor;
 
 use crate::api::{ApiContext, BoundApiServer};
 use crate::config::{
     InboundConfig, ShadowsocksInboundSettings, TrojanInboundSettings, VlessInboundSettings,
-    XrayConfig,
+    VmessInboundSettings, XrayConfig,
 };
+use crate::net::access_log::AccessLogger;
+use crate::net::dns::DnsResolver;
 use crate::protocol::shadowsocks::ShadowsocksHandler;
 use crate::protocol::trojan::TrojanHandler;
 use crate::protocol::vless::VlessHandler;
-use crate::protocol::InboundProtocol;
+use crate::protocol::vmess::VmessHandler;
+use crate::protocol::{InboundProtocol, SessionServices};
 use crate::router::Router;
 use crate::stats::StatsRegistry;
 use crate::transport::grpc::GrpcAcceptor;
 use crate::transport::httpupgrade::HttpUpgradeAcceptor;
 use crate::transport::proxy_proto::read_proxy_protocol;
 use crate::transport::reality::{RealityAcceptOutcome, RealityAcceptor};
-use crate::transport::tls::build_tls_acceptor;
+use crate::transport::tls::ReloadableTlsAcceptor;
 use crate::transport::ws::WsAcceptor;
 use crate::transport::xhttp::XhttpAcceptor;
 use crate::transport::{ConnectionMeta, InboundStream};
@@ -32,7 +34,7 @@ use crate::transport::{ConnectionMeta, InboundStream};
 #[derive(Clone)]
 enum SecurityLayer {
     None,
-    Tls(TlsAcceptor),
+    Tls(ReloadableTlsAcceptor),
     Reality(Arc<RealityAcceptor>),
 }
 
@@ -43,6 +45,24 @@ enum TransportLayer {
     HttpUpgrade(Arc<HttpUpgradeAcceptor>),
     Grpc(Arc<GrpcAcceptor>),
     Xhttp(Arc<XhttpAcceptor>),
+}
+
+/// Handle allowing zero-downtime hot reload of all TLS certificates (triggered on `SIGHUP` or tests).
+#[derive(Clone)]
+pub struct TlsReloadHandle {
+    acceptors: Vec<(String, ReloadableTlsAcceptor)>,
+}
+
+impl TlsReloadHandle {
+    pub fn reload_all(&self) -> Result<()> {
+        for (tag, acc) in &self.acceptors {
+            acc.reload().with_context(|| {
+                format!("failed to reload TLS certificates for inbound '{tag}'")
+            })?;
+            tracing::info!(inbound = %tag, "reloaded TLS certificates");
+        }
+        Ok(())
+    }
 }
 
 struct BoundInbound {
@@ -59,10 +79,10 @@ struct BoundInbound {
 
 pub struct Server {
     inbounds: Vec<BoundInbound>,
-    router: Arc<Router>,
-    stats: Option<Arc<StatsRegistry>>,
+    services: SessionServices,
     api_server: Option<BoundApiServer>,
     handshake_timeout: Duration,
+    tls_reload: TlsReloadHandle,
 }
 
 impl Server {
@@ -76,6 +96,16 @@ impl Server {
             Some(Arc::new(StatsRegistry::new()))
         } else {
             None
+        };
+        let dns = match &config.dns {
+            Some(dcfg) => Some(Arc::new(DnsResolver::from_config(dcfg)?)),
+            None => None,
+        };
+        let access_log = match config.log.as_ref().and_then(|l| l.access.as_deref()) {
+            Some(path) if !path.is_empty() && !path.eq_ignore_ascii_case("none") => {
+                Some(AccessLogger::open(path).await?)
+            }
+            _ => None,
         };
 
         let api_tag = config.api.as_ref().map(|a| a.tag.as_str());
@@ -93,6 +123,7 @@ impl Server {
 
         let mut inbounds = Vec::with_capacity(config.inbounds.len());
         let mut inbound_registry = HashMap::new();
+        let mut tls_acceptors = Vec::new();
 
         for (idx, icfg) in config.inbounds.iter().enumerate() {
             let tag = icfg
@@ -112,6 +143,9 @@ impl Server {
             let bound_list = bind_inbound_ports(icfg, idx).await?;
             if let Some(first) = bound_list.first() {
                 inbound_registry.insert(tag.clone(), first.handler.clone());
+                if let SecurityLayer::Tls(ref acc) = first.security {
+                    tls_acceptors.push((tag.clone(), acc.clone()));
+                }
             }
             inbounds.extend(bound_list);
         }
@@ -130,10 +164,17 @@ impl Server {
 
         Ok(Self {
             inbounds,
-            router,
-            stats,
+            services: SessionServices {
+                router,
+                stats,
+                dns,
+                access_log,
+            },
             api_server,
             handshake_timeout,
+            tls_reload: TlsReloadHandle {
+                acceptors: tls_acceptors,
+            },
         })
     }
 
@@ -149,7 +190,11 @@ impl Server {
     }
 
     pub fn stats(&self) -> Option<Arc<StatsRegistry>> {
-        self.stats.clone()
+        self.services.stats.clone()
+    }
+
+    pub fn tls_reload_handle(&self) -> TlsReloadHandle {
+        self.tls_reload.clone()
     }
 
     pub async fn run(self) -> Result<()> {
@@ -161,7 +206,30 @@ impl Server {
         F: Future<Output = ()>,
     {
         let (tx, rx) = watch::channel(false);
-        let mut handles = Vec::with_capacity(self.inbounds.len() * 2 + 1);
+        let mut handles = Vec::with_capacity(self.inbounds.len() * 2 + 2);
+
+        // Spawn Unix SIGHUP listener for zero-downtime TLS certificate hot reload
+        #[cfg(unix)]
+        {
+            let reload_handle = self.tls_reload.clone();
+            let mut hup_rx = rx.clone();
+            handles.push(tokio::spawn(async move {
+                if let Ok(mut sighup) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                {
+                    loop {
+                        tokio::select! {
+                            _ = hup_rx.changed() => break,
+                            _ = sighup.recv() => {
+                                if let Err(e) = reload_handle.reload_all() {
+                                    tracing::error!(error = %e, "SIGHUP TLS reload failed; keeping active certs");
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        }
 
         if let Some(api) = self.api_server {
             let api_rx = rx.clone();
@@ -173,16 +241,15 @@ impl Server {
         let handshake_timeout = self.handshake_timeout;
 
         for inbound in self.inbounds {
-            let router = Arc::clone(&self.router);
-            let stats = self.stats.clone();
+            let services = self.services.clone();
             let mut shutdown_rx = rx.clone();
 
             if let (Some(udp_sock), InboundProtocol::Shadowsocks(ss)) =
                 (inbound.udp_listener, &inbound.handler)
             {
                 let ss_c = Arc::clone(ss);
-                let router_u = Arc::clone(&router);
-                let stats_u = stats.clone();
+                let router_u = Arc::clone(&services.router);
+                let stats_u = services.stats.clone();
                 let rx_u = rx.clone();
                 handles.push(tokio::spawn(async move {
                     ss_c.serve_udp(udp_sock, router_u, stats_u, rx_u).await;
@@ -234,8 +301,7 @@ impl Server {
                             let security = inbound.security.clone();
                             let transport = inbound.transport.clone();
                             let handler = inbound.handler.clone();
-                            let router = Arc::clone(&router);
-                            let stats = stats.clone();
+                            let services = services.clone();
                             let mut local_addr = inbound.local_addr;
                             let accept_pp = inbound.accept_proxy_protocol;
 
@@ -274,7 +340,8 @@ impl Server {
                                             is_tls_or_reality: false,
                                         },
                                     ),
-                                    SecurityLayer::Tls(acceptor) => {
+                                    SecurityLayer::Tls(reloadable) => {
+                                        let acceptor = reloadable.current();
                                         let handshake = tokio::time::timeout(
                                             handshake_timeout,
                                             acceptor.accept(tcp_stream),
@@ -327,7 +394,7 @@ impl Server {
 
                                 match transport {
                                     TransportLayer::Tcp => {
-                                        if let Err(e) = handler.handle_connection(stream, meta, router, stats).await {
+                                        if let Err(e) = handler.handle_connection(stream, meta, services).await {
                                             tracing::debug!(%peer_addr, error = %e, "connection ended with error");
                                         }
                                     }
@@ -339,7 +406,7 @@ impl Server {
                                         .await;
                                         match ws_res {
                                             Ok(Ok(ws_stream)) => {
-                                                if let Err(e) = handler.handle_connection(ws_stream, meta, router, stats).await {
+                                                if let Err(e) = handler.handle_connection(ws_stream, meta, services).await {
                                                     tracing::debug!(%peer_addr, error = %e, "WS connection ended with error");
                                                 }
                                             }
@@ -359,7 +426,7 @@ impl Server {
                                         .await;
                                         match hu_res {
                                             Ok(Ok(upgraded)) => {
-                                                if let Err(e) = handler.handle_connection(upgraded, meta, router, stats).await {
+                                                if let Err(e) = handler.handle_connection(upgraded, meta, services).await {
                                                     tracing::debug!(%peer_addr, error = %e, "HTTPUpgrade connection ended with error");
                                                 }
                                             }
@@ -373,12 +440,12 @@ impl Server {
                                     }
                                     TransportLayer::Grpc(grpc_acceptor) => {
                                         grpc_acceptor
-                                            .serve_connection(stream, meta, handler, router, stats)
+                                            .serve_connection(stream, meta, handler, services)
                                             .await;
                                     }
                                     TransportLayer::Xhttp(xhttp_acceptor) => {
                                         xhttp_acceptor
-                                            .serve_connection(stream, meta, handler, router, stats)
+                                            .serve_connection(stream, meta, handler, services)
                                             .await;
                                     }
                                 }
@@ -439,6 +506,15 @@ async fn bind_inbound_ports(cfg: &InboundConfig, idx: usize) -> Result<Vec<Bound
             InboundProtocol::Shadowsocks(Arc::new(ShadowsocksHandler::from_settings(
                 tag.clone(),
                 ss_settings,
+                sniffing,
+            )?))
+        }
+        "vmess" => {
+            let vmess_settings: VmessInboundSettings = serde_json::from_value(cfg.settings.clone())
+                .with_context(|| format!("{tag}: invalid VMess settings"))?;
+            InboundProtocol::Vmess(Arc::new(VmessHandler::from_settings(
+                tag.clone(),
+                vmess_settings,
                 sniffing,
             )?))
         }
@@ -517,7 +593,7 @@ async fn bind_inbound_ports(cfg: &InboundConfig, idx: usize) -> Result<Vec<Bound
                     .tls_settings
                     .as_ref()
                     .with_context(|| format!("{tag}: missing tlsSettings"))?;
-                security = SecurityLayer::Tls(build_tls_acceptor(tls_cfg)?);
+                security = SecurityLayer::Tls(ReloadableTlsAcceptor::new(tls_cfg.clone())?);
             }
             "reality" => {
                 let reality_cfg = stream
