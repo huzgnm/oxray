@@ -69,8 +69,6 @@ impl XrayConfig {
 pub struct ApiConfig {
     #[serde(default = "default_api_tag")]
     pub tag: String,
-    /// Optional direct bind address (`127.0.0.1:10085`). If omitted, oxray looks for a
-    /// `dokodemo-door` inbound matching `api.tag`.
     pub listen: Option<String>,
     #[serde(default)]
     pub services: Vec<String>,
@@ -121,12 +119,55 @@ pub enum PortSpec {
 
 impl PortSpec {
     pub fn as_u16(&self) -> Result<u16> {
+        let ports = self.to_ports()?;
+        if ports.len() != 1 {
+            bail!("expected a single port, got {} ports", ports.len());
+        }
+        Ok(ports[0])
+    }
+
+    /// Expands a single port (`443`, `"443"`), comma-separated list (`"8443,9443"`),
+    /// or inclusive range (`"10000-10005"`) into concrete port numbers.
+    pub fn to_ports(&self) -> Result<Vec<u16>> {
         match self {
-            PortSpec::Number(p) => Ok(*p),
-            PortSpec::String(s) => s
-                .trim()
-                .parse::<u16>()
-                .with_context(|| format!("invalid port value '{s}' (single port expected)")),
+            PortSpec::Number(p) => Ok(vec![*p]),
+            PortSpec::String(s) => {
+                let mut ports = Vec::new();
+                for part in s.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    if let Some((a, b)) = part.split_once('-') {
+                        let lo: u16 = a
+                            .trim()
+                            .parse()
+                            .with_context(|| format!("invalid port range start '{a}'"))?;
+                        let hi: u16 = b
+                            .trim()
+                            .parse()
+                            .with_context(|| format!("invalid port range end '{b}'"))?;
+                        if lo > hi {
+                            bail!("invalid port range '{part}': start > end");
+                        }
+                        if (hi - lo) > 1024 {
+                            bail!("port range '{part}' exceeds safety limit of 1024 ports");
+                        }
+                        for p in lo..=hi {
+                            ports.push(p);
+                        }
+                    } else {
+                        let p: u16 = part
+                            .parse()
+                            .with_context(|| format!("invalid port value '{part}'"))?;
+                        ports.push(p);
+                    }
+                }
+                if ports.is_empty() {
+                    bail!("empty port specification");
+                }
+                Ok(ports)
+            }
         }
     }
 }
@@ -231,6 +272,8 @@ pub struct StreamSettings {
     pub ws_settings: Option<WsSettings>,
     pub httpupgrade_settings: Option<HttpUpgradeSettings>,
     pub grpc_settings: Option<GrpcSettings>,
+    #[serde(alias = "splithttpSettings")]
+    pub xhttp_settings: Option<XhttpSettings>,
     pub sockopt: Option<SockoptConfig>,
 }
 
@@ -249,6 +292,8 @@ pub struct TlsSettings {
     pub alpn: Vec<String>,
     pub min_version: Option<String>,
     pub max_version: Option<String>,
+    #[serde(default)]
+    pub allow_insecure: bool,
     #[serde(default)]
     pub certificates: Vec<TlsCertificateConfig>,
 }
@@ -361,6 +406,16 @@ pub struct GrpcSettings {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct XhttpSettings {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct SockoptConfig {
     pub tcp_no_delay: Option<bool>,
     pub tcp_keep_alive_interval: Option<u64>,
@@ -376,6 +431,7 @@ pub struct OutboundConfig {
     pub send_through: Option<String>,
     #[serde(default)]
     pub settings: serde_json::Value,
+    pub stream_settings: Option<StreamSettings>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -383,6 +439,51 @@ pub struct OutboundConfig {
 pub struct FreedomSettings {
     pub domain_strategy: Option<String>,
     pub redirect: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocksOutboundSettings {
+    pub servers: Vec<SocksServerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocksServerConfig {
+    pub address: String,
+    pub port: u16,
+    #[serde(default)]
+    pub users: Vec<SocksUserConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SocksUserConfig {
+    pub user: String,
+    pub pass: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VlessOutboundSettings {
+    pub vnext: Vec<VlessVnextConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VlessVnextConfig {
+    pub address: String,
+    pub port: u16,
+    pub users: Vec<VlessOutboundUser>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VlessOutboundUser {
+    pub id: String,
+    pub encryption: Option<String>,
+    #[serde(default)]
+    pub flow: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -436,6 +537,7 @@ impl XrayConfig {
                 protocol: "freedom".to_string(),
                 send_through: None,
                 settings: serde_json::Value::Null,
+                stream_settings: None,
             });
         }
         Ok(cfg)
@@ -453,9 +555,9 @@ impl XrayConfig {
                 .tag
                 .clone()
                 .unwrap_or_else(|| format!("inbound[{idx}]"));
-            let _port = inbound
+            let _ports = inbound
                 .port
-                .as_u16()
+                .to_ports()
                 .with_context(|| format!("{tag}: invalid port"))?;
 
             if let Some(listen) = &inbound.listen {
@@ -523,10 +625,17 @@ impl XrayConfig {
                     .to_ascii_lowercase();
                 if !matches!(
                     net.as_str(),
-                    "tcp" | "raw" | "ws" | "websocket" | "httpupgrade" | "grpc"
+                    "tcp"
+                        | "raw"
+                        | "ws"
+                        | "websocket"
+                        | "httpupgrade"
+                        | "grpc"
+                        | "xhttp"
+                        | "splithttp"
                 ) {
                     bail!(
-                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw, ws, httpupgrade, grpc)"
+                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw, ws, httpupgrade, grpc, xhttp)"
                     );
                 }
 
@@ -582,10 +691,34 @@ impl XrayConfig {
                 }
             }
             let proto = outbound.protocol.to_ascii_lowercase();
-            if proto != "freedom" && proto != "blackhole" {
-                bail!(
-                    "{tag}: unsupported outbound protocol '{proto}' (currently supported: freedom, blackhole)"
-                );
+            match proto.as_str() {
+                "freedom" | "blackhole" => {}
+                "socks" => {
+                    let s: SocksOutboundSettings =
+                        serde_json::from_value(outbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid socks outbound settings"))?;
+                    if s.servers.is_empty() {
+                        bail!("{tag}: socks outbound requires at least one server");
+                    }
+                }
+                "vless" => {
+                    let v: VlessOutboundSettings =
+                        serde_json::from_value(outbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid vless outbound settings"))?;
+                    let first = v
+                        .vnext
+                        .first()
+                        .with_context(|| format!("{tag}: vless outbound requires vnext"))?;
+                    let user = first
+                        .users
+                        .first()
+                        .with_context(|| format!("{tag}: vless outbound vnext requires a user"))?;
+                    Uuid::parse_str(&user.id)
+                        .with_context(|| format!("{tag}: invalid vless outbound user UUID"))?;
+                }
+                other => bail!(
+                    "{tag}: unsupported outbound protocol '{other}' (currently supported: freedom, blackhole, socks, vless)"
+                ),
             }
             outbound_tags.insert(tag);
         }

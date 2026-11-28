@@ -1,3 +1,4 @@
+pub mod mux;
 pub mod shadowsocks;
 pub mod trojan;
 pub mod vision;

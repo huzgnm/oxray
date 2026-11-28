@@ -348,7 +348,21 @@ impl VlessHandler {
                 );
             }
             VlessCommand::Mux => {
-                bail!("VLESS Mux (0x03) is not supported yet");
+                tracing::info!(
+                    inbound = %self.tag,
+                    user = %client.email,
+                    peer = %meta.peer_addr,
+                    "accepted VLESS Mux session"
+                );
+                crate::protocol::mux::handle_vless_mux(
+                    stream,
+                    header.version,
+                    &self.tag,
+                    &client.email,
+                    router,
+                    stats,
+                )
+                .await?;
             }
         }
 
