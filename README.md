@@ -4,7 +4,7 @@ A VPN/proxy server node written in Rust that reads Xray-core `config.json` files
 
 The goal is a single static binary with predictable memory use and no garbage-collector pauses, aimed at running many users per node behind panels such as 3x-ui, Marzban and XrayR.
 
-> Status: early development. VLESS over TCP with TLS or REALITY, including XTLS Vision, works and is covered by tests that emulate an Xray client. It has not yet been tested against real Xray/sing-box clients at scale, load-tested or audited, so do not rely on it for production traffic.
+> Status: early development. Tested locally against the official Xray-core 26.11.9 client (chrome fingerprint): REALITY + Vision, TLS + Vision, WebSocket + TLS, UDP over XUDP, TCP over Mux and fallbacks all work, including 32 MB transfers and parallel connections. It has not been load-tested on real networks, tried with sing-box or other clients, or audited, so do not rely on it for production traffic yet.
 
 ## What works today
 
@@ -12,6 +12,7 @@ The goal is a single static binary with predictable memory use and no garbage-co
 | --- | --- |
 | Inbound | VLESS (no encryption), UUID auth, TCP and UDP relay |
 | Flow | `xtls-rprx-vision` with raw TCP copy after the inner TLS 1.3 handshake |
+| Mux | Mux.Cool with XUDP (how Xray clients send UDP by default and always under Vision), full-cone UDP, TCP sessions when `mux` is enabled in the client |
 | Fallbacks | Match by SNI and ALPN, PROXY protocol v1 (`xver: 1`) |
 | Transport | TCP (`tcp` / `raw`), WebSocket (`ws`, path/Host check, `?ed=` early data) |
 | Security | TLS 1.2 / 1.3 via rustls, PEM file or inline certs, ALPN; REALITY (`serverNames`, `shortIds`, `maxTimeDiff`, client version bounds, unauthenticated traffic forwarded to `dest`) |
@@ -28,7 +29,8 @@ Anything oxray cannot handle yet (for example `geosite:`, `regexp:`, `geoip:cn`,
 - REALITY handshake mimicry: the TLS 1.3 handshake comes from rustls rather than copying the `dest` server's, so a passive observer comparing the two could tell them apart
 - XTLS Vision over WebSocket or other non-raw transports (Xray does not support this either)
 - VMess, Trojan, Shadowsocks
-- Mux, GeoIP/GeoSite databases, sniffing
+- GeoIP/GeoSite databases, sniffing
+- XUDP session reuse across connections (global ID is read but not used)
 - Traffic statistics and the gRPC API used by panels
 - Multiple certificates selected by SNI (the first certificate is used)
 

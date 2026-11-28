@@ -14,6 +14,7 @@ use crate::net::addr::{Address, Destination};
 use crate::net::idle::{
     copy_bidirectional_idle, ActivityTimer, CONN_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT,
 };
+use crate::protocol::mux::serve_mux;
 use crate::protocol::vision::{relay_vless_vision, FLOW_VISION, FLOW_VISION_UDP443};
 use crate::router::Router;
 use crate::transport::{ConnectionMeta, IntoXtls};
@@ -300,7 +301,44 @@ impl VlessHandler {
                 );
             }
             VlessCommand::Mux => {
-                bail!("VLESS Mux (0x03) is not supported yet");
+                tracing::info!(
+                    inbound = %self.tag,
+                    user = %client.email,
+                    peer = %meta.peer_addr,
+                    vision = use_vision,
+                    "accepted VLESS Mux"
+                );
+                if use_vision {
+                    // Xray clients always carry UDP this way under Vision. The mux stream sits
+                    // behind the Vision padding layer; TCP sessions inside it are refused.
+                    let Ok(parts) = stream.into_xtls() else {
+                        bail!("XTLS Vision requires TLS or REALITY directly over TCP");
+                    };
+                    let (vision_side, mux_side) = tokio::io::duplex(64 * 1024);
+                    let mux = serve_mux(
+                        mux_side,
+                        self.tag.clone(),
+                        client.email.clone(),
+                        Arc::clone(&router),
+                        false,
+                    );
+                    let vision =
+                        relay_vless_vision(parts, vision_side, header.uuid, header.version);
+                    let (vision_res, mux_res) = tokio::join!(vision, mux);
+                    mux_res?;
+                    vision_res?;
+                } else {
+                    stream.write_all(&[header.version, 0x00]).await?;
+                    stream.flush().await?;
+                    serve_mux(
+                        stream,
+                        self.tag.clone(),
+                        client.email.clone(),
+                        Arc::clone(&router),
+                        true,
+                    )
+                    .await?;
+                }
             }
         }
 

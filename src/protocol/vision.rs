@@ -13,9 +13,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use rand::Rng;
 use rustls::ServerConnection;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::TcpStream;
 
 use crate::net::idle::{ActivityTimer, CONN_IDLE_TIMEOUT};
 use crate::transport::XtlsParts;
@@ -490,12 +489,15 @@ impl XtlsSource {
 }
 
 /// Relays an authenticated VLESS Vision session between the client and `remote`.
-pub async fn relay_vless_vision(
+pub async fn relay_vless_vision<R>(
     parts: XtlsParts,
-    remote: TcpStream,
+    remote: R,
     uuid: [u8; 16],
     vless_version: u8,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64)>
+where
+    R: AsyncRead + AsyncWrite + Unpin,
+{
     let XtlsParts { conn, tcp, pending } = parts;
     let (tcp_read, tcp_write) = tcp.into_split();
     let sink = XtlsSink {
@@ -508,7 +510,7 @@ pub async fn relay_vless_vision(
         pending,
         sink: sink.clone(),
     };
-    let (mut remote_read, mut remote_write) = remote.into_split();
+    let (mut remote_read, mut remote_write) = tokio::io::split(remote);
     let state = Mutex::new(TrafficState::default());
     let activity = ActivityTimer::new();
 
