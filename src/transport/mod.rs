@@ -1,4 +1,7 @@
+pub mod prefixed;
+pub mod reality;
 pub mod tls;
+pub mod ws;
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -8,19 +11,23 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 
-/// Metadata extracted from the transport layer (TCP / TLS) for protocol handlers and fallbacks.
+use crate::transport::prefixed::PrefixedStream;
+
+/// Metadata extracted from the transport layer (TCP / TLS / REALITY) for protocol handlers and fallbacks.
 #[derive(Debug, Clone)]
 pub struct ConnectionMeta {
     pub peer_addr: SocketAddr,
     pub local_addr: SocketAddr,
     pub sni: Option<String>,
     pub alpn: Option<String>,
+    pub is_tls_or_reality: bool,
 }
 
-/// Unified stream type over plain TCP or TLS-wrapped TCP.
+/// Unified stream type over plain TCP, TLS-wrapped TCP, or REALITY TLS 1.3 over PrefixedStream.
 pub enum InboundStream {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+    Reality(Box<TlsStream<PrefixedStream<TcpStream>>>),
 }
 
 impl AsyncRead for InboundStream {
@@ -32,6 +39,7 @@ impl AsyncRead for InboundStream {
         match self.get_mut() {
             InboundStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             InboundStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            InboundStream::Reality(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -45,6 +53,7 @@ impl AsyncWrite for InboundStream {
         match self.get_mut() {
             InboundStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             InboundStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            InboundStream::Reality(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -52,6 +61,7 @@ impl AsyncWrite for InboundStream {
         match self.get_mut() {
             InboundStream::Plain(s) => Pin::new(s).poll_flush(cx),
             InboundStream::Tls(s) => Pin::new(s).poll_flush(cx),
+            InboundStream::Reality(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -59,6 +69,7 @@ impl AsyncWrite for InboundStream {
         match self.get_mut() {
             InboundStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             InboundStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            InboundStream::Reality(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
