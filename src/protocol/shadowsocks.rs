@@ -1,22 +1,28 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 
+use aes::{Aes128, Aes256};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rand::RngCore;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
+use ring::aead::{
+    Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, watch};
 
 use crate::config::{ShadowsocksInboundSettings, SniffingConfig};
 use crate::net::addr::{Address, Destination};
 use crate::net::idle::{ActivityTimer, CONN_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT};
 use crate::net::sniff::sniff_bytes;
+use crate::net::udp::UdpNat;
 use crate::router::Router;
 use crate::stats::{CountingStream, StatsRegistry, TrafficCounter};
 use crate::transport::ConnectionMeta;
@@ -34,6 +40,7 @@ const SS2022_MAX_TIME_DIFF_SECS: u64 = 30;
 /// Salts are remembered for twice the allowed clock skew (SIP022), so a replay inside the
 /// timestamp window is always caught.
 const SS2022_SALT_TTL: Duration = Duration::from_secs(2 * SS2022_MAX_TIME_DIFF_SECS);
+const SS2022_UDP_IDLE: Duration = Duration::from_secs(60);
 
 const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
@@ -43,6 +50,7 @@ const ATYP_IPV6: u8 = 0x04;
 pub enum Ss2022Cipher {
     Aes128Gcm,
     Aes256Gcm,
+    ChaCha20Poly1305,
 }
 
 impl Ss2022Cipher {
@@ -50,8 +58,9 @@ impl Ss2022Cipher {
         match method.trim().to_ascii_lowercase().as_str() {
             "2022-blake3-aes-128-gcm" => Ok(Self::Aes128Gcm),
             "2022-blake3-aes-256-gcm" => Ok(Self::Aes256Gcm),
+            "2022-blake3-chacha20-poly1305" => Ok(Self::ChaCha20Poly1305),
             other => bail!(
-                "unsupported Shadowsocks method '{other}' (supported: 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm)"
+                "unsupported Shadowsocks method '{other}' (supported: 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm, 2022-blake3-chacha20-poly1305)"
             ),
         }
     }
@@ -59,7 +68,7 @@ impl Ss2022Cipher {
     pub fn key_len(&self) -> usize {
         match self {
             Self::Aes128Gcm => 16,
-            Self::Aes256Gcm => 32,
+            Self::Aes256Gcm | Self::ChaCha20Poly1305 => 32,
         }
     }
 
@@ -67,8 +76,19 @@ impl Ss2022Cipher {
         match self {
             Self::Aes128Gcm => &AES_128_GCM,
             Self::Aes256Gcm => &AES_256_GCM,
+            Self::ChaCha20Poly1305 => &CHACHA20_POLY1305,
         }
     }
+
+    pub fn supports_sip022_aes_udp(&self) -> bool {
+        matches!(self, Self::Aes128Gcm | Self::Aes256Gcm)
+    }
+}
+
+pub fn generate_ss2022_psk(key_len: usize) -> String {
+    let mut raw = vec![0u8; key_len];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    STANDARD.encode(raw)
 }
 
 pub fn validate_settings(settings: &ShadowsocksInboundSettings) -> Result<()> {
@@ -83,6 +103,9 @@ pub fn validate_settings(settings: &ShadowsocksInboundSettings) -> Result<()> {
             cipher.key_len(),
             psk.len()
         );
+    }
+    if !settings.clients.is_empty() && cipher == Ss2022Cipher::ChaCha20Poly1305 {
+        bail!("multi-user Shadowsocks 2022 (clients) needs an AES method; SIP023 identity headers are not defined for chacha20-poly1305");
     }
     for c in &settings.clients {
         decode_psk(cipher, &c.password).with_context(|| {
@@ -147,6 +170,9 @@ fn eih_cipher_block(
                 c.decrypt_block(b)
             }
         }
+        Ss2022Cipher::ChaCha20Poly1305 => {
+            unreachable!("identity headers need an AES method; rejected by validate_settings")
+        }
     }
 }
 
@@ -173,6 +199,103 @@ fn make_le_nonce(counter: u64) -> Nonce {
     Nonce::assume_unique_for_key(n)
 }
 
+fn aes_ecb_encrypt_block(cipher: Ss2022Cipher, psk: &[u8], block: &mut [u8; 16]) -> Result<()> {
+    match cipher {
+        Ss2022Cipher::Aes128Gcm => {
+            let enc = Aes128::new_from_slice(psk).map_err(|_| anyhow!("invalid AES-128 key"))?;
+            enc.encrypt_block(block.into());
+            Ok(())
+        }
+        Ss2022Cipher::Aes256Gcm => {
+            let enc = Aes256::new_from_slice(psk).map_err(|_| anyhow!("invalid AES-256 key"))?;
+            enc.encrypt_block(block.into());
+            Ok(())
+        }
+        Ss2022Cipher::ChaCha20Poly1305 => {
+            bail!("SIP022 AES-ECB separate UDP header is only defined for AES-GCM ciphers")
+        }
+    }
+}
+
+fn aes_ecb_decrypt_block(cipher: Ss2022Cipher, psk: &[u8], block: &mut [u8; 16]) -> Result<()> {
+    match cipher {
+        Ss2022Cipher::Aes128Gcm => {
+            let dec = Aes128::new_from_slice(psk).map_err(|_| anyhow!("invalid AES-128 key"))?;
+            dec.decrypt_block(block.into());
+            Ok(())
+        }
+        Ss2022Cipher::Aes256Gcm => {
+            let dec = Aes256::new_from_slice(psk).map_err(|_| anyhow!("invalid AES-256 key"))?;
+            dec.decrypt_block(block.into());
+            Ok(())
+        }
+        Ss2022Cipher::ChaCha20Poly1305 => {
+            bail!("SIP022 AES-ECB separate UDP header is only defined for AES-GCM ciphers")
+        }
+    }
+}
+
+const SS2022_UDP_MAX_SESSIONS: usize = 4096;
+const SS2022_UDP_REPLAY_WINDOW: u64 = 1024;
+
+struct UdpClientPacket {
+    session_id: u64,
+    packet_id: u64,
+    dest: Destination,
+    payload: Vec<u8>,
+    psk: Vec<u8>,
+    email: String,
+}
+
+struct SsUdpSession {
+    client_addr: Mutex<SocketAddr>,
+    window: Mutex<ReplayWindow>,
+    uplink: mpsc::Sender<(Destination, Vec<u8>)>,
+}
+
+/// Sliding window over packet IDs (SIP022 requires replay protection for UDP).
+#[derive(Default)]
+struct ReplayWindow {
+    started: bool,
+    max: u64,
+    bits: [u64; (SS2022_UDP_REPLAY_WINDOW / 64) as usize],
+}
+
+impl ReplayWindow {
+    fn slot(id: u64) -> (usize, u64) {
+        let s = id % SS2022_UDP_REPLAY_WINDOW;
+        ((s / 64) as usize, 1u64 << (s % 64))
+    }
+
+    /// Returns true (and records the ID) if it was not seen and is not too old.
+    fn accept(&mut self, id: u64) -> bool {
+        if !self.started {
+            self.started = true;
+            self.max = id;
+        } else if id > self.max {
+            if id - self.max >= SS2022_UDP_REPLAY_WINDOW {
+                self.bits = Default::default();
+            } else {
+                for skipped in self.max + 1..id {
+                    let (w, b) = Self::slot(skipped);
+                    self.bits[w] &= !b;
+                }
+            }
+            self.max = id;
+            let (w, b) = Self::slot(id);
+            self.bits[w] &= !b;
+        } else if self.max - id >= SS2022_UDP_REPLAY_WINDOW {
+            return false;
+        }
+        let (w, b) = Self::slot(id);
+        if self.bits[w] & b != 0 {
+            return false;
+        }
+        self.bits[w] |= b;
+        true
+    }
+}
+
 pub struct ShadowsocksHandler {
     pub tag: String,
     cipher: Ss2022Cipher,
@@ -182,6 +305,7 @@ pub struct ShadowsocksHandler {
     multi_user: bool,
     users: RwLock<HashMap<[u8; 16], SsUser>>,
     sniffing: SniffingConfig,
+    udp_enabled: bool,
     seen_salts: Mutex<HashMap<Vec<u8>, Instant>>,
 }
 
@@ -204,6 +328,13 @@ impl ShadowsocksHandler {
                 .unwrap_or_else(|| hex::encode(psk_hash(&upsk)));
             users.insert(psk_hash(&upsk), SsUser { psk: upsk, email });
         }
+        let udp_enabled = settings
+            .network
+            .as_deref()
+            .unwrap_or("tcp")
+            .to_ascii_lowercase()
+            .contains("udp")
+            && cipher.supports_sip022_aes_udp();
         Ok(Self {
             tag,
             cipher,
@@ -212,8 +343,13 @@ impl ShadowsocksHandler {
             multi_user: !settings.clients.is_empty(),
             users: RwLock::new(users),
             sniffing,
+            udp_enabled,
             seen_salts: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn udp_enabled(&self) -> bool {
+        self.udp_enabled
     }
 
     /// Adds a user at runtime (management API). Only valid in multi-user mode.
@@ -274,6 +410,199 @@ impl ShadowsocksHandler {
         Ok(())
     }
 
+    /// Runs the SIP022 UDP relay (AES methods) on `udp_listener` until shutdown.
+    ///
+    /// Each client session gets its own NAT and task, so a slow DNS lookup or send only
+    /// delays that session. Packet IDs pass a sliding replay window, and the client address
+    /// is updated only by packets that authenticate and are new.
+    pub async fn serve_udp(
+        self: Arc<Self>,
+        udp_listener: Arc<UdpSocket>,
+        router: Arc<Router>,
+        stats: Option<Arc<StatsRegistry>>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        if !self.cipher.supports_sip022_aes_udp() {
+            return;
+        }
+        let sessions: Arc<Mutex<HashMap<u64, Arc<SsUdpSession>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let mut buf = vec![0u8; 65535];
+        loop {
+            let (n, peer) = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = udp_listener.recv_from(&mut buf) => match res {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                }
+            };
+            let Some(pkt) = self.open_udp_packet(&buf[..n]) else {
+                continue;
+            };
+
+            let existing = sessions
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&pkt.session_id).cloned());
+            let session = match existing {
+                Some(s) => s,
+                None => {
+                    if sessions.lock().map(|m| m.len()).unwrap_or(0) >= SS2022_UDP_MAX_SESSIONS {
+                        continue;
+                    }
+                    let Ok(s) = self
+                        .new_udp_session(&pkt, peer, &udp_listener, &router, &stats, &sessions)
+                        .await
+                    else {
+                        continue;
+                    };
+                    s
+                }
+            };
+
+            if !session
+                .window
+                .lock()
+                .map(|mut w| w.accept(pkt.packet_id))
+                .unwrap_or(false)
+            {
+                tracing::debug!(%peer, "Shadowsocks 2022 UDP replay dropped");
+                continue;
+            }
+            if let Ok(mut addr) = session.client_addr.lock() {
+                *addr = peer;
+            }
+            let _ = session.uplink.try_send((pkt.dest, pkt.payload));
+        }
+    }
+
+    /// Decrypts and parses one client UDP packet; `None` if it does not authenticate.
+    fn open_udp_packet(&self, data: &[u8]) -> Option<UdpClientPacket> {
+        let eih_len = if self.multi_user { SS2022_EIH_LEN } else { 0 };
+        if data.len() < 16 + eih_len + 11 + SS2022_TAG_LEN {
+            return None;
+        }
+        let mut sep: [u8; 16] = data[..16].try_into().ok()?;
+        aes_ecb_decrypt_block(self.cipher, &self.psk, &mut sep).ok()?;
+
+        let (psk, email) = if self.multi_user {
+            // SIP023 (UDP): EIH = AES(iPSK, BLAKE3(uPSK)[..16] XOR separate_header).
+            let mut eih: [u8; 16] = data[16..32].try_into().ok()?;
+            aes_ecb_decrypt_block(self.cipher, &self.psk, &mut eih).ok()?;
+            for (b, s) in eih.iter_mut().zip(sep.iter()) {
+                *b ^= s;
+            }
+            let users = self.users.read().ok()?;
+            let user = users.get(&eih)?;
+            (user.psk.clone(), user.email.clone())
+        } else {
+            (self.psk.clone(), self.email.clone())
+        };
+
+        let nonce: [u8; 12] = sep[4..16].try_into().ok()?;
+        let subkey = derive_ss2022_subkey(self.cipher, &psk, &sep[0..8]);
+        let mut body = data[16 + eih_len..].to_vec();
+        let pt = subkey
+            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut body)
+            .ok()?;
+        if pt.len() < 11 || pt[0] != SS2022_TYPE_CLIENT {
+            return None;
+        }
+        let ts = u64::from_be_bytes(pt[1..9].try_into().ok()?);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if now.abs_diff(ts) > SS2022_MAX_TIME_DIFF_SECS {
+            return None;
+        }
+        let pad_len = u16::from_be_bytes([pt[9], pt[10]]) as usize;
+        let addr_start = 11 + pad_len;
+        if addr_start >= pt.len() {
+            return None;
+        }
+        let (addr, port, consumed) = parse_socks5_slice(&pt[addr_start..]).ok()?;
+        Some(UdpClientPacket {
+            session_id: u64::from_be_bytes(sep[0..8].try_into().ok()?),
+            packet_id: u64::from_be_bytes(sep[8..16].try_into().ok()?),
+            dest: Destination::udp(addr, port),
+            payload: pt[addr_start + consumed..].to_vec(),
+            psk,
+            email,
+        })
+    }
+
+    async fn new_udp_session(
+        self: &Arc<Self>,
+        first: &UdpClientPacket,
+        peer: SocketAddr,
+        listener: &Arc<UdpSocket>,
+        router: &Arc<Router>,
+        stats: &Option<Arc<StatsRegistry>>,
+        sessions: &Arc<Mutex<HashMap<u64, Arc<SsUdpSession>>>>,
+    ) -> io::Result<Arc<SsUdpSession>> {
+        let outbound = router.route(&self.tag, &first.dest);
+        let counter = TrafficCounter::for_connection(
+            stats.as_ref(),
+            &self.tag,
+            Some(&first.email),
+            outbound.tag(),
+        );
+        let nat = Arc::new(UdpNat::bind(&self.tag, Arc::clone(router), counter).await?);
+        let (uplink, mut uplink_rx) = mpsc::channel::<(Destination, Vec<u8>)>(256);
+        let session = Arc::new(SsUdpSession {
+            client_addr: Mutex::new(peer),
+            window: Mutex::new(ReplayWindow::default()),
+            uplink,
+        });
+        if let Ok(mut m) = sessions.lock() {
+            m.insert(first.session_id, Arc::clone(&session));
+        }
+
+        let nat_up = Arc::clone(&nat);
+        let up_task = tokio::spawn(async move {
+            while let Some((dest, data)) = uplink_rx.recv().await {
+                nat_up.send(&dest, &data).await;
+            }
+        });
+
+        let handler = Arc::clone(self);
+        let listener = Arc::clone(listener);
+        let sessions = Arc::clone(sessions);
+        let sess = Arc::clone(&session);
+        let client_sid = first.session_id;
+        let psk = first.psk.clone();
+        tokio::spawn(async move {
+            let server_sid = rand::random::<u64>();
+            let mut packet_id = 0u64;
+            let mut buf = vec![0u8; 65535];
+            while let Some((n, source)) = nat.recv(&mut buf, SS2022_UDP_IDLE).await {
+                let Ok(encoded) = encode_ss2022_udp_packet(
+                    handler.cipher,
+                    &psk,
+                    SS2022_TYPE_SERVER,
+                    server_sid,
+                    Some(client_sid),
+                    packet_id,
+                    &source,
+                    &buf[..n],
+                ) else {
+                    continue;
+                };
+                packet_id += 1;
+                let to = sess.client_addr.lock().map(|a| *a).ok();
+                if let Some(to) = to {
+                    let _ = listener.send_to(&encoded, to).await;
+                }
+            }
+            up_task.abort();
+            if let Ok(mut m) = sessions.lock() {
+                m.remove(&client_sid);
+            }
+        });
+        Ok(session)
+    }
+
     pub async fn handle_connection<S>(
         &self,
         mut stream: S,
@@ -286,7 +615,6 @@ impl ShadowsocksHandler {
     {
         let key_len = self.cipher.key_len();
 
-        // 1. Read client salt + fixed request header + variable request header within HANDSHAKE_TIMEOUT
         let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let mut client_salt = vec![0u8; key_len];
             stream.read_exact(&mut client_salt).await?;
@@ -310,7 +638,6 @@ impl ShadowsocksHandler {
             let read_key = derive_ss2022_subkey(self.cipher, &user_psk, &client_salt);
             let mut read_nonce = 0u64;
 
-            // Fixed header: [type(1) | timestamp(8) | var_len(2)] + tag(16)
             let mut fixed_ct = [0u8; 11 + SS2022_TAG_LEN];
             stream.read_exact(&mut fixed_ct).await?;
             let fixed_pt = read_key
@@ -339,7 +666,6 @@ impl ShadowsocksHandler {
                 bail!("Shadowsocks 2022 variable header too short: {var_len}");
             }
 
-            // Variable header: [SOCKS5 addr + port | padding_len(2) | padding | initial_payload] + tag(16)
             let mut var_ct = vec![0u8; var_len + SS2022_TAG_LEN];
             stream.read_exact(&mut var_ct).await?;
             let var_pt = read_key
@@ -385,8 +711,8 @@ impl ShadowsocksHandler {
             user_psk,
             user_email,
         ) = handshake?;
+        let _online = stats.as_ref().and_then(|s| s.track_online(&user_email));
 
-        // Optional sniffing on initial payload
         let sniffed = if self.sniffing.enabled && !initial_payload.is_empty() {
             sniff_bytes(&initial_payload, &self.sniffing.dest_override)
         } else {
@@ -396,9 +722,11 @@ impl ShadowsocksHandler {
         let mut dial_dest = orig_dest;
         let sniffed_proto = sniffed.as_ref().map(|s| s.protocol.as_str());
         if let Some(ref s) = sniffed {
-            route_dest.address = Address::Domain(s.domain.clone());
-            if !self.sniffing.route_only {
-                dial_dest.address = Address::Domain(s.domain.clone());
+            if !s.domain.is_empty() {
+                route_dest.address = Address::Domain(s.domain.clone());
+                if !self.sniffing.route_only {
+                    dial_dest.address = Address::Domain(s.domain.clone());
+                }
             }
         }
 
@@ -562,6 +890,94 @@ impl ShadowsocksHandler {
     }
 }
 
+/// Encodes a SIP022 AES-128/256-GCM UDP packet (client or server).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ss2022_udp_packet(
+    cipher: Ss2022Cipher,
+    psk: &[u8],
+    pkt_type: u8,
+    session_id: u64,
+    client_session_id: Option<u64>,
+    packet_id: u64,
+    addr: &Destination,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let mut sep_hdr = [0u8; 16];
+    sep_hdr[0..8].copy_from_slice(&session_id.to_be_bytes());
+    sep_hdr[8..16].copy_from_slice(&packet_id.to_be_bytes());
+    let nonce_bytes: [u8; 12] = sep_hdr[4..16].try_into().unwrap();
+    let subkey = derive_ss2022_subkey(cipher, psk, &sep_hdr[0..8]);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let mut body = Vec::with_capacity(32 + payload.len() + SS2022_TAG_LEN);
+    body.push(pkt_type);
+    body.extend_from_slice(&now.to_be_bytes());
+    if let Some(csid) = client_session_id {
+        body.extend_from_slice(&csid.to_be_bytes());
+    }
+    body.extend_from_slice(&0u16.to_be_bytes()); // padding_len = 0
+    body.extend_from_slice(&crate::protocol::trojan::encode_socks5_addr(addr));
+    body.extend_from_slice(payload);
+
+    subkey
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            &mut body,
+        )
+        .map_err(|_| anyhow!("SS2022 UDP seal failed"))?;
+
+    aes_ecb_encrypt_block(cipher, psk, &mut sep_hdr)?;
+    let mut out = Vec::with_capacity(16 + body.len());
+    out.extend_from_slice(&sep_hdr);
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+/// Decodes a SIP022 AES-128/256-GCM server UDP response packet (used in tests).
+pub fn decode_ss2022_udp_server_packet(
+    cipher: Ss2022Cipher,
+    psk: &[u8],
+    expected_client_sid: u64,
+    packet: &[u8],
+) -> Result<(Destination, Vec<u8>)> {
+    if packet.len() < 16 + 19 + SS2022_TAG_LEN {
+        bail!("SS2022 UDP packet too short");
+    }
+    let mut sep_hdr: [u8; 16] = packet[..16].try_into().unwrap();
+    aes_ecb_decrypt_block(cipher, psk, &mut sep_hdr)?;
+    let nonce_bytes: [u8; 12] = sep_hdr[4..16].try_into().unwrap();
+    let subkey = derive_ss2022_subkey(cipher, psk, &sep_hdr[0..8]);
+
+    let mut body = packet[16..].to_vec();
+    let pt = subkey
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::empty(),
+            &mut body,
+        )
+        .map_err(|_| anyhow!("SS2022 UDP response auth failed"))?;
+
+    if pt[0] != SS2022_TYPE_SERVER {
+        bail!("unexpected SS2022 UDP response type");
+    }
+    let csid = u64::from_be_bytes(pt[9..17].try_into().unwrap());
+    if csid != expected_client_sid {
+        bail!("SS2022 UDP response client_session_id mismatch");
+    }
+    let pad_len = u16::from_be_bytes([pt[17], pt[18]]) as usize;
+    let addr_start = 19 + pad_len;
+    let (addr, port, consumed) = parse_socks5_slice(&pt[addr_start..])?;
+    Ok((
+        Destination::udp(addr, port),
+        pt[addr_start + consumed..].to_vec(),
+    ))
+}
+
 fn parse_socks5_slice(buf: &[u8]) -> Result<(Address, u16, usize)> {
     if buf.is_empty() {
         bail!("empty SOCKS5 address");
@@ -605,8 +1021,6 @@ fn parse_socks5_slice(buf: &[u8]) -> Result<(Address, u16, usize)> {
     Ok((addr, port, pos + 2))
 }
 
-/// Encodes a Shadowsocks 2022 client request stream prefix (salt + fixed header + variable header
-/// with initial payload) and returns `(wire_bytes, client_salt, write_key, next_nonce)`.
 pub fn encode_ss2022_client_handshake(
     cipher: Ss2022Cipher,
     psk: &[u8],
@@ -674,7 +1088,6 @@ fn encode_handshake(
     Ok((wire, salt, key, 2))
 }
 
-/// Reads and decrypts the Shadowsocks 2022 server response header + initial payload (used in tests).
 pub async fn read_ss2022_server_response<R: AsyncRead + Unpin>(
     reader: &mut R,
     cipher: Ss2022Cipher,

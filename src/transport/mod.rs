@@ -6,6 +6,7 @@ pub mod reality;
 pub mod record;
 pub mod tls;
 pub mod ws;
+pub mod xhttp;
 
 use std::net::SocketAddr;
 use std::pin::Pin;

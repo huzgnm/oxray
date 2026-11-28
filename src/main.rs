@@ -48,6 +48,12 @@ enum Commands {
         #[arg(short = 'i', long = "input")]
         input: Option<String>,
     },
+    /// Generate a base64 PSK for Shadowsocks 2022 (16 bytes for AES-128, 32 bytes for AES-256/ChaCha20)
+    Ss2022Key {
+        /// Key length in bytes (16 or 32)
+        #[arg(short = 'l', long = "length", default_value_t = 32)]
+        length: usize,
+    },
     /// Query a running oxray node's management API
     Api {
         #[command(subcommand)]
@@ -89,6 +95,16 @@ async fn main() -> Result<()> {
             };
             println!("Private key: {priv_b64}");
             println!("Public key: {pub_b64}");
+            return Ok(());
+        }
+        Some(Commands::Ss2022Key { length }) => {
+            if length != 16 && length != 32 {
+                anyhow::bail!("Shadowsocks 2022 key length must be 16 or 32 bytes, got {length}");
+            }
+            println!(
+                "{}",
+                oxray::protocol::shadowsocks::generate_ss2022_psk(length)
+            );
             return Ok(());
         }
         Some(Commands::Api { action }) => match action {

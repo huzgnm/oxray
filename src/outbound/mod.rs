@@ -1,15 +1,22 @@
+pub mod proxy;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
-use crate::config::{FreedomSettings, OutboundConfig};
+use crate::config::{
+    FreedomSettings, OutboundConfig, SocksOutboundSettings, VlessOutboundSettings,
+};
 use crate::net::addr::{Address, Destination};
+use crate::outbound::proxy::{OutboundStream, SocksOutbound, VlessOutbound};
 
 #[derive(Debug, Clone)]
 pub enum Outbound {
     Freedom(FreedomOutbound),
     Blackhole { tag: String },
+    Socks(SocksOutbound),
+    Vless(VlessOutbound),
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +77,20 @@ impl Outbound {
                 }))
             }
             "blackhole" => Ok(Outbound::Blackhole { tag }),
+            "socks" => {
+                let settings: SocksOutboundSettings = serde_json::from_value(cfg.settings.clone())
+                    .with_context(|| format!("{tag}: invalid socks outbound settings"))?;
+                Ok(Outbound::Socks(SocksOutbound::from_config(tag, settings)?))
+            }
+            "vless" => {
+                let settings: VlessOutboundSettings = serde_json::from_value(cfg.settings.clone())
+                    .with_context(|| format!("{tag}: invalid vless outbound settings"))?;
+                Ok(Outbound::Vless(VlessOutbound::from_config(
+                    tag,
+                    settings,
+                    cfg.stream_settings.as_ref(),
+                )?))
+            }
             other => bail!("{tag}: unsupported outbound protocol '{other}'"),
         }
     }
@@ -78,15 +99,19 @@ impl Outbound {
         match self {
             Outbound::Freedom(f) => &f.tag,
             Outbound::Blackhole { tag } => tag,
+            Outbound::Socks(s) => &s.tag,
+            Outbound::Vless(v) => &v.tag,
         }
     }
 
-    pub async fn dial_tcp(&self, dest: &Destination) -> Result<TcpStream> {
+    pub async fn dial_tcp(&self, dest: &Destination) -> Result<OutboundStream> {
         match self {
             Outbound::Blackhole { tag } => {
                 bail!("connection to {dest} blocked by blackhole outbound '{tag}'")
             }
-            Outbound::Freedom(f) => f.dial_tcp(dest).await,
+            Outbound::Freedom(f) => Ok(OutboundStream::Direct(f.dial_tcp(dest).await?)),
+            Outbound::Socks(s) => s.dial_tcp(dest).await,
+            Outbound::Vless(v) => v.dial_tcp(dest).await,
         }
     }
 
@@ -96,6 +121,18 @@ impl Outbound {
                 bail!("UDP session to {dest} blocked by blackhole outbound '{tag}'")
             }
             Outbound::Freedom(f) => f.dial_udp(dest).await,
+            Outbound::Socks(s) => {
+                bail!(
+                    "UDP relay over SOCKS5 outbound '{}' is not supported yet",
+                    s.tag
+                )
+            }
+            Outbound::Vless(v) => {
+                bail!(
+                    "UDP relay over VLESS outbound '{}' is not supported yet",
+                    v.tag
+                )
+            }
         }
     }
 }

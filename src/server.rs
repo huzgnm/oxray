@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
@@ -27,6 +27,7 @@ use crate::transport::reality::{RealityAcceptOutcome, RealityAcceptor};
 use crate::transport::record::TlsRecordReader;
 use crate::transport::tls::build_tls_acceptor;
 use crate::transport::ws::WsAcceptor;
+use crate::transport::xhttp::XhttpAcceptor;
 use crate::transport::{ConnectionMeta, InboundStream};
 
 #[derive(Clone)]
@@ -42,11 +43,13 @@ enum TransportLayer {
     WebSocket(Arc<WsAcceptor>),
     HttpUpgrade(Arc<HttpUpgradeAcceptor>),
     Grpc(Arc<GrpcAcceptor>),
+    Xhttp(Arc<XhttpAcceptor>),
 }
 
 struct BoundInbound {
     tag: String,
     listener: TcpListener,
+    udp_listener: Option<Arc<UdpSocket>>,
     local_addr: SocketAddr,
     security: SecurityLayer,
     transport: TransportLayer,
@@ -107,9 +110,11 @@ impl Server {
                 continue;
             }
 
-            let bound = bind_inbound(icfg, idx).await?;
-            inbound_registry.insert(bound.tag.clone(), bound.handler.clone());
-            inbounds.push(bound);
+            let bound_list = bind_inbound_ports(icfg, idx).await?;
+            if let Some(first) = bound_list.first() {
+                inbound_registry.insert(tag.clone(), first.handler.clone());
+            }
+            inbounds.extend(bound_list);
         }
 
         let api_server = if let Some(addr) = api_bind_addr {
@@ -157,7 +162,7 @@ impl Server {
         F: Future<Output = ()>,
     {
         let (tx, rx) = watch::channel(false);
-        let mut handles = Vec::with_capacity(self.inbounds.len() + 1);
+        let mut handles = Vec::with_capacity(self.inbounds.len() * 2 + 1);
 
         if let Some(api) = self.api_server {
             let api_rx = rx.clone();
@@ -173,6 +178,18 @@ impl Server {
             let stats = self.stats.clone();
             let mut shutdown_rx = rx.clone();
 
+            if let (Some(udp_sock), InboundProtocol::Shadowsocks(ss)) =
+                (inbound.udp_listener, &inbound.handler)
+            {
+                let ss_c = Arc::clone(ss);
+                let router_u = Arc::clone(&router);
+                let stats_u = stats.clone();
+                let rx_u = rx.clone();
+                handles.push(tokio::spawn(async move {
+                    ss_c.serve_udp(udp_sock, router_u, stats_u, rx_u).await;
+                }));
+            }
+
             let sec_label = match &inbound.security {
                 SecurityLayer::None => "none",
                 SecurityLayer::Tls(_) => "tls",
@@ -183,6 +200,7 @@ impl Server {
                 TransportLayer::WebSocket(_) => "ws",
                 TransportLayer::HttpUpgrade(_) => "httpupgrade",
                 TransportLayer::Grpc(_) => "grpc",
+                TransportLayer::Xhttp(_) => "xhttp",
             };
 
             tracing::info!(
@@ -359,6 +377,11 @@ impl Server {
                                             .serve_connection(stream, meta, handler, router, stats)
                                             .await;
                                     }
+                                    TransportLayer::Xhttp(xhttp_acceptor) => {
+                                        xhttp_acceptor
+                                            .serve_connection(stream, meta, handler, router, stats)
+                                            .await;
+                                    }
                                 }
                             });
                         }
@@ -379,7 +402,7 @@ impl Server {
     }
 }
 
-async fn bind_inbound(cfg: &InboundConfig, idx: usize) -> Result<BoundInbound> {
+async fn bind_inbound_ports(cfg: &InboundConfig, idx: usize) -> Result<Vec<BoundInbound>> {
     let tag = cfg.tag.clone().unwrap_or_else(|| format!("inbound[{idx}]"));
     let listen_ip: IpAddr = match &cfg.listen {
         Some(s) => s
@@ -387,8 +410,7 @@ async fn bind_inbound(cfg: &InboundConfig, idx: usize) -> Result<BoundInbound> {
             .with_context(|| format!("{tag}: invalid listen IP '{s}'"))?,
         None => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
     };
-    let port = cfg.port.as_u16()?;
-    let bind_addr = SocketAddr::new(listen_ip, port);
+    let ports = cfg.port.to_ports()?;
     let sniffing = cfg.sniffing.clone().unwrap_or_default();
 
     let handler = match cfg.protocol.to_ascii_lowercase().as_str() {
@@ -476,6 +498,11 @@ async fn bind_inbound(cfg: &InboundConfig, idx: usize) -> Result<BoundInbound> {
                     stream.grpc_settings.as_ref(),
                 )));
             }
+            "xhttp" | "splithttp" => {
+                transport = TransportLayer::Xhttp(Arc::new(XhttpAcceptor::from_settings(
+                    stream.xhttp_settings.as_ref(),
+                )));
+            }
             other => bail!("{tag}: unsupported stream network '{other}'"),
         }
 
@@ -505,21 +532,41 @@ async fn bind_inbound(cfg: &InboundConfig, idx: usize) -> Result<BoundInbound> {
         }
     }
 
-    let listener = TcpListener::bind(bind_addr)
-        .await
-        .with_context(|| format!("{tag}: failed to bind {bind_addr}"))?;
-    let local_addr = listener.local_addr()?;
+    let mut out = Vec::with_capacity(ports.len());
+    for port in ports {
+        let bind_addr = SocketAddr::new(listen_ip, port);
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .with_context(|| format!("{tag}: failed to bind {bind_addr}"))?;
+        let local_addr = listener.local_addr()?;
 
-    Ok(BoundInbound {
-        tag,
-        listener,
-        local_addr,
-        security,
-        transport,
-        handler,
-        tcp_nodelay,
-        accept_proxy_protocol,
-    })
+        let udp_listener = if let InboundProtocol::Shadowsocks(ss) = &handler {
+            if ss.udp_enabled() {
+                let udp_sock = UdpSocket::bind(local_addr)
+                    .await
+                    .with_context(|| format!("{tag}: failed to bind UDP {local_addr}"))?;
+                Some(Arc::new(udp_sock))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        out.push(BoundInbound {
+            tag: tag.clone(),
+            listener,
+            udp_listener,
+            local_addr,
+            security: security.clone(),
+            transport: transport.clone(),
+            handler: handler.clone(),
+            tcp_nodelay,
+            accept_proxy_protocol,
+        });
+    }
+
+    Ok(out)
 }
 
 async fn shutdown_signal() {

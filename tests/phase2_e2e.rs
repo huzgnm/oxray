@@ -653,6 +653,7 @@ async fn reality_auth_vision_and_camouflage_mirror_e2e() {
         alpn: vec!["http/1.1".into()],
         min_version: Some("1.2".into()),
         max_version: Some("1.3".into()),
+        allow_insecure: false,
         certificates: vec![oxray::config::TlsCertificateConfig {
             certificate_file: None,
             key_file: None,
