@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -258,6 +258,7 @@ impl VlessHandler {
             }
             other => bail!("unsupported VLESS flow '{other}'"),
         };
+        let _online_guard = stats.as_ref().and_then(|s| s.track_online(&client.email));
 
         match header.command {
             VlessCommand::Tcp(orig_dest) => {
@@ -300,9 +301,11 @@ impl VlessHandler {
                     let mut dial_dest = orig_dest;
                     let sniffed_proto = sniffed.as_ref().map(|s| s.protocol.as_str());
                     if let Some(ref s) = sniffed {
-                        route_dest.address = Address::Domain(s.domain.clone());
-                        if !self.sniffing.route_only {
-                            dial_dest.address = Address::Domain(s.domain.clone());
+                        if !s.domain.is_empty() {
+                            route_dest.address = Address::Domain(s.domain.clone());
+                            if !self.sniffing.route_only {
+                                dial_dest.address = Address::Domain(s.domain.clone());
+                            }
                         }
                     }
 
@@ -712,9 +715,13 @@ where
         .with_context(|| format!("failed to connect to fallback destination '{dest}'"))?;
     let _ = backend.set_nodelay(true);
 
-    if fallback.xver == 1 {
-        let header = build_proxy_protocol_v1(meta);
-        backend.write_all(header.as_bytes()).await?;
+    if fallback.xver == 1 || fallback.xver == 2 {
+        let header = crate::transport::proxy_proto::encode_proxy_protocol(
+            fallback.xver,
+            meta.peer_addr,
+            meta.local_addr,
+        );
+        backend.write_all(&header).await?;
     }
 
     if !recorded.is_empty() {
@@ -723,26 +730,6 @@ where
 
     let _ = copy_bidirectional_idle(&mut client, &mut backend, CONN_IDLE_TIMEOUT).await;
     Ok(())
-}
-
-fn build_proxy_protocol_v1(meta: &ConnectionMeta) -> String {
-    match (meta.peer_addr.ip(), meta.local_addr.ip()) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => format!(
-            "PROXY TCP4 {} {} {} {}\r\n",
-            src,
-            dst,
-            meta.peer_addr.port(),
-            meta.local_addr.port()
-        ),
-        (IpAddr::V6(src), IpAddr::V6(dst)) => format!(
-            "PROXY TCP6 {} {} {} {}\r\n",
-            src,
-            dst,
-            meta.peer_addr.port(),
-            meta.local_addr.port()
-        ),
-        _ => "PROXY UNKNOWN\r\n".to_string(),
-    }
 }
 
 /// Encodes a VLESS v0 client request header (used in tests and future client mode).

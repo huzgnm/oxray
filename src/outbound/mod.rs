@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{anyhow, bail, Context, Result};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 use crate::config::{FreedomSettings, OutboundConfig};
 use crate::net::addr::{Address, Destination};
@@ -17,6 +17,7 @@ pub struct FreedomOutbound {
     pub tag: String,
     pub domain_strategy: DomainStrategy,
     pub redirect: Option<String>,
+    pub send_through: Option<IpAddr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +34,14 @@ impl Outbound {
             .tag
             .clone()
             .unwrap_or_else(|| format!("outbound[{idx}]"));
+        let send_through = match &cfg.send_through {
+            Some(s) if !s.is_empty() && s != "0.0.0.0" && s != "::" => Some(
+                s.parse::<IpAddr>()
+                    .with_context(|| format!("{tag}: invalid sendThrough IP '{s}'"))?,
+            ),
+            _ => None,
+        };
+
         match cfg.protocol.to_ascii_lowercase().as_str() {
             "freedom" => {
                 let settings: FreedomSettings = if cfg.settings.is_null() {
@@ -57,6 +66,7 @@ impl Outbound {
                     tag,
                     domain_strategy: strategy,
                     redirect: settings.redirect,
+                    send_through,
                 }))
             }
             "blackhole" => Ok(Outbound::Blackhole { tag }),
@@ -129,7 +139,28 @@ impl FreedomOutbound {
         let addrs = self.resolve(dest).await?;
         let mut last_err = None;
         for addr in addrs {
-            match TcpStream::connect(addr).await {
+            let connect_res = match self.send_through {
+                Some(bind_ip) if bind_ip.is_ipv4() == addr.is_ipv4() => {
+                    let socket = if addr.is_ipv4() {
+                        TcpSocket::new_v4()
+                    } else {
+                        TcpSocket::new_v6()
+                    };
+                    match socket {
+                        Ok(sock) => {
+                            if let Err(e) = sock.bind(SocketAddr::new(bind_ip, 0)) {
+                                Err(e)
+                            } else {
+                                sock.connect(addr).await
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => TcpStream::connect(addr).await,
+            };
+
+            match connect_res {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
                     return Ok(stream);
@@ -148,9 +179,11 @@ impl FreedomOutbound {
     pub async fn dial_udp(&self, dest: &Destination) -> Result<(UdpSocket, SocketAddr)> {
         let addrs = self.resolve(dest).await?;
         let target = addrs[0];
-        let bind_addr = match target.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        let bind_addr = match (self.send_through, target.ip()) {
+            (Some(st), IpAddr::V4(_)) if st.is_ipv4() => SocketAddr::new(st, 0),
+            (Some(st), IpAddr::V6(_)) if st.is_ipv6() => SocketAddr::new(st, 0),
+            (_, IpAddr::V4(_)) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            (_, IpAddr::V6(_)) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
         let socket = UdpSocket::bind(bind_addr)
             .await

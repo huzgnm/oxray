@@ -1,10 +1,11 @@
 //! Full-cone UDP relay shared by protocols whose packets each carry a destination
 //! (Mux.Cool/XUDP, Trojan UDP).
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 
@@ -23,7 +24,13 @@ pub struct UdpNat {
     router: Arc<Router>,
     counter: TrafficCounter,
     activity: ActivityTimer,
+    /// Resolved addresses per destination, so a client sending a domain name in every
+    /// packet does not trigger a DNS lookup per packet.
+    resolved: Mutex<HashMap<Destination, (SocketAddr, Instant)>>,
 }
+
+const RESOLVE_TTL: Duration = Duration::from_secs(60);
+const RESOLVE_CACHE_MAX: usize = 256;
 
 impl UdpNat {
     pub async fn bind(
@@ -38,6 +45,7 @@ impl UdpNat {
             router,
             counter,
             activity: ActivityTimer::new(),
+            resolved: Mutex::new(HashMap::new()),
         })
     }
 
@@ -49,12 +57,29 @@ impl UdpNat {
             tracing::debug!(dest = %dest, outbound = %outbound.tag(), "UDP packet dropped by routing");
             return;
         };
-        let target = match freedom.resolve(dest).await {
-            Ok(addrs) => addrs[0],
-            Err(e) => {
-                tracing::debug!(dest = %dest, error = %e, "UDP resolve failed");
-                return;
-            }
+        let cached = self.resolved.lock().ok().and_then(|c| {
+            c.get(dest)
+                .filter(|(_, at)| at.elapsed() < RESOLVE_TTL)
+                .map(|(a, _)| *a)
+        });
+        let target = match cached {
+            Some(addr) => addr,
+            None => match freedom.resolve(dest).await {
+                Ok(addrs) => {
+                    let addr = addrs[0];
+                    if let Ok(mut c) = self.resolved.lock() {
+                        if c.len() >= RESOLVE_CACHE_MAX {
+                            c.clear();
+                        }
+                        c.insert(dest.clone(), (addr, Instant::now()));
+                    }
+                    addr
+                }
+                Err(e) => {
+                    tracing::debug!(dest = %dest, error = %e, "UDP resolve failed");
+                    return;
+                }
+            },
         };
         let socket = match target {
             SocketAddr::V4(_) => &self.v4,

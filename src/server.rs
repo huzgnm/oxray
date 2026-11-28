@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::net::TcpListener;
@@ -13,13 +14,15 @@ use crate::config::{
     InboundConfig, ShadowsocksInboundSettings, TrojanInboundSettings, VlessInboundSettings,
     XrayConfig,
 };
-use crate::net::idle::HANDSHAKE_TIMEOUT;
 use crate::protocol::shadowsocks::ShadowsocksHandler;
 use crate::protocol::trojan::TrojanHandler;
 use crate::protocol::vless::VlessHandler;
 use crate::protocol::InboundProtocol;
 use crate::router::Router;
 use crate::stats::StatsRegistry;
+use crate::transport::grpc::GrpcAcceptor;
+use crate::transport::httpupgrade::HttpUpgradeAcceptor;
+use crate::transport::proxy_proto::read_proxy_protocol;
 use crate::transport::reality::{RealityAcceptOutcome, RealityAcceptor};
 use crate::transport::record::TlsRecordReader;
 use crate::transport::tls::build_tls_acceptor;
@@ -37,6 +40,8 @@ enum SecurityLayer {
 enum TransportLayer {
     Tcp,
     WebSocket(Arc<WsAcceptor>),
+    HttpUpgrade(Arc<HttpUpgradeAcceptor>),
+    Grpc(Arc<GrpcAcceptor>),
 }
 
 struct BoundInbound {
@@ -47,6 +52,7 @@ struct BoundInbound {
     transport: TransportLayer,
     handler: InboundProtocol,
     tcp_nodelay: bool,
+    accept_proxy_protocol: bool,
 }
 
 pub struct Server {
@@ -54,12 +60,14 @@ pub struct Server {
     router: Arc<Router>,
     stats: Option<Arc<StatsRegistry>>,
     api_server: Option<BoundApiServer>,
+    handshake_timeout: Duration,
 }
 
 impl Server {
     pub async fn build(config: XrayConfig) -> Result<Self> {
         config.validate()?;
 
+        let handshake_timeout = config.handshake_timeout();
         let router = Arc::new(Router::build(&config.outbounds, config.routing.as_ref())?);
         let stats_enabled = config.stats.is_some() || config.api.is_some();
         let stats = if stats_enabled {
@@ -121,10 +129,10 @@ impl Server {
             router,
             stats,
             api_server,
+            handshake_timeout,
         })
     }
 
-    /// Returns the actual bound `(tag, SocketAddr)` for every proxy listener.
     pub fn bound_addrs(&self) -> Vec<(String, SocketAddr)> {
         self.inbounds
             .iter()
@@ -132,22 +140,18 @@ impl Server {
             .collect()
     }
 
-    /// Returns the bound management API address if enabled.
     pub fn api_addr(&self) -> Option<SocketAddr> {
         self.api_server.as_ref().map(|a| a.local_addr)
     }
 
-    /// Returns a reference to the traffic stats registry if enabled.
     pub fn stats(&self) -> Option<Arc<StatsRegistry>> {
         self.stats.clone()
     }
 
-    /// Runs the server until Ctrl+C / SIGTERM is received.
     pub async fn run(self) -> Result<()> {
         self.run_until(shutdown_signal()).await
     }
 
-    /// Runs the server until the provided `shutdown` future resolves.
     pub async fn run_until<F>(self, shutdown: F) -> Result<()>
     where
         F: Future<Output = ()>,
@@ -162,6 +166,8 @@ impl Server {
             }));
         }
 
+        let handshake_timeout = self.handshake_timeout;
+
         for inbound in self.inbounds {
             let router = Arc::clone(&self.router);
             let stats = self.stats.clone();
@@ -175,6 +181,8 @@ impl Server {
             let trans_label = match &inbound.transport {
                 TransportLayer::Tcp => "tcp",
                 TransportLayer::WebSocket(_) => "ws",
+                TransportLayer::HttpUpgrade(_) => "httpupgrade",
+                TransportLayer::Grpc(_) => "grpc",
             };
 
             tracing::info!(
@@ -194,7 +202,7 @@ impl Server {
                             break;
                         }
                         accepted = inbound.listener.accept() => {
-                            let (tcp_stream, peer_addr) = match accepted {
+                            let (mut tcp_stream, mut peer_addr) = match accepted {
                                 Ok(pair) => pair,
                                 Err(e) => {
                                     tracing::warn!(inbound = %inbound.tag, error = %e, "failed to accept TCP connection");
@@ -211,9 +219,33 @@ impl Server {
                             let handler = inbound.handler.clone();
                             let router = Arc::clone(&router);
                             let stats = stats.clone();
-                            let local_addr = inbound.local_addr;
+                            let mut local_addr = inbound.local_addr;
+                            let accept_pp = inbound.accept_proxy_protocol;
 
                             tokio::spawn(async move {
+                                if accept_pp {
+                                    match tokio::time::timeout(
+                                        handshake_timeout,
+                                        read_proxy_protocol(&mut tcp_stream),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(Some(info))) => {
+                                            peer_addr = info.src;
+                                            local_addr = info.dst;
+                                        }
+                                        Ok(Ok(None)) => {}
+                                        Ok(Err(e)) => {
+                                            tracing::debug!(%peer_addr, error = %e, "PROXY protocol header invalid");
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            tracing::debug!(%peer_addr, "PROXY protocol header timed out");
+                                            return;
+                                        }
+                                    }
+                                }
+
                                 let (stream, meta) = match security {
                                     SecurityLayer::None => (
                                         InboundStream::Plain(tcp_stream),
@@ -227,7 +259,7 @@ impl Server {
                                     ),
                                     SecurityLayer::Tls(acceptor) => {
                                         let handshake = tokio::time::timeout(
-                                            HANDSHAKE_TIMEOUT,
+                                            handshake_timeout,
                                             acceptor.accept(TlsRecordReader::new(tcp_stream)),
                                         )
                                         .await;
@@ -284,7 +316,7 @@ impl Server {
                                     }
                                     TransportLayer::WebSocket(ws_acceptor) => {
                                         let ws_res = tokio::time::timeout(
-                                            HANDSHAKE_TIMEOUT,
+                                            handshake_timeout,
                                             ws_acceptor.accept(stream),
                                         )
                                         .await;
@@ -301,6 +333,31 @@ impl Server {
                                                 tracing::debug!(%peer_addr, "WebSocket handshake timed out");
                                             }
                                         }
+                                    }
+                                    TransportLayer::HttpUpgrade(hu_acceptor) => {
+                                        let hu_res = tokio::time::timeout(
+                                            handshake_timeout,
+                                            hu_acceptor.accept(stream),
+                                        )
+                                        .await;
+                                        match hu_res {
+                                            Ok(Ok(upgraded)) => {
+                                                if let Err(e) = handler.handle_connection(upgraded, meta, router, stats).await {
+                                                    tracing::debug!(%peer_addr, error = %e, "HTTPUpgrade connection ended with error");
+                                                }
+                                            }
+                                            Ok(Err(e)) => {
+                                                tracing::debug!(%peer_addr, error = %e, "HTTPUpgrade handshake failed");
+                                            }
+                                            Err(_) => {
+                                                tracing::debug!(%peer_addr, "HTTPUpgrade handshake timed out");
+                                            }
+                                        }
+                                    }
+                                    TransportLayer::Grpc(grpc_acceptor) => {
+                                        grpc_acceptor
+                                            .serve_connection(stream, meta, handler, router, stats)
+                                            .await;
                                     }
                                 }
                             });
@@ -370,12 +427,31 @@ async fn bind_inbound(cfg: &InboundConfig, idx: usize) -> Result<BoundInbound> {
     let mut security = SecurityLayer::None;
     let mut transport = TransportLayer::Tcp;
     let mut tcp_nodelay = true;
+    let mut accept_proxy_protocol = false;
 
     if let Some(stream) = &cfg.stream_settings {
         if let Some(sockopt) = &stream.sockopt {
             if let Some(nd) = sockopt.tcp_no_delay {
                 tcp_nodelay = nd;
             }
+            if sockopt.accept_proxy_protocol {
+                accept_proxy_protocol = true;
+            }
+        }
+        if stream
+            .tcp_settings
+            .as_ref()
+            .is_some_and(|t| t.accept_proxy_protocol)
+            || stream
+                .ws_settings
+                .as_ref()
+                .is_some_and(|w| w.accept_proxy_protocol)
+            || stream
+                .httpupgrade_settings
+                .as_ref()
+                .is_some_and(|h| h.accept_proxy_protocol)
+        {
+            accept_proxy_protocol = true;
         }
 
         let net = stream
@@ -388,6 +464,16 @@ async fn bind_inbound(cfg: &InboundConfig, idx: usize) -> Result<BoundInbound> {
             "ws" | "websocket" => {
                 transport = TransportLayer::WebSocket(Arc::new(WsAcceptor::from_settings(
                     stream.ws_settings.as_ref(),
+                )));
+            }
+            "httpupgrade" => {
+                transport = TransportLayer::HttpUpgrade(Arc::new(
+                    HttpUpgradeAcceptor::from_settings(stream.httpupgrade_settings.as_ref()),
+                ));
+            }
+            "grpc" => {
+                transport = TransportLayer::Grpc(Arc::new(GrpcAcceptor::from_settings(
+                    stream.grpc_settings.as_ref(),
                 )));
             }
             other => bail!("{tag}: unsupported stream network '{other}'"),
@@ -432,6 +518,7 @@ async fn bind_inbound(cfg: &InboundConfig, idx: usize) -> Result<BoundInbound> {
         transport,
         handler,
         tcp_nodelay,
+        accept_proxy_protocol,
     })
 }
 

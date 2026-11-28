@@ -1,4 +1,7 @@
+pub mod grpc;
+pub mod httpupgrade;
 pub mod prefixed;
+pub mod proxy_proto;
 pub mod reality;
 pub mod record;
 pub mod tls;
@@ -15,7 +18,7 @@ use tokio_rustls::server::TlsStream;
 use crate::transport::prefixed::PrefixedStream;
 use crate::transport::record::TlsRecordReader;
 
-/// Metadata extracted from the transport layer (TCP / TLS / REALITY) for protocol handlers and fallbacks.
+/// Metadata extracted from the transport layer (TCP / TLS / REALITY / PROXY protocol).
 #[derive(Debug, Clone)]
 pub struct ConnectionMeta {
     pub peer_addr: SocketAddr,
@@ -107,5 +110,19 @@ impl AsyncWrite for InboundStream {
             InboundStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
             InboundStream::Reality(s) => Pin::new(s).poll_shutdown(cx),
         }
+    }
+}
+
+/// HTTPUpgrade (and sniffed streams) wrap the connection; Vision cannot run underneath.
+impl<S> IntoXtls for PrefixedStream<S> {
+    fn into_xtls(self) -> Result<XtlsParts, Self> {
+        Err(self)
+    }
+}
+
+/// gRPC streams are HTTP/2-multiplexed; Vision cannot run underneath.
+impl IntoXtls for tokio::io::DuplexStream {
+    fn into_xtls(self) -> Result<XtlsParts, Self> {
+        Err(self)
     }
 }

@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -302,9 +301,11 @@ impl RealityAcceptor {
         })?;
         let _ = backend.set_nodelay(true);
 
-        if self.xver == 1 {
-            let header = build_proxy_v1(peer_addr, local_addr);
-            backend.write_all(header.as_bytes()).await?;
+        if self.xver == 1 || self.xver == 2 {
+            let header = crate::transport::proxy_proto::encode_proxy_protocol(
+                self.xver, peer_addr, local_addr,
+            );
+            backend.write_all(&header).await?;
         }
         if !raw_bytes.is_empty() {
             backend.write_all(raw_bytes).await?;
@@ -766,30 +767,6 @@ fn parse_client_ver(raw: &str) -> Result<Option<(u8, u8, u8)>> {
         parts[1].parse()?,
         parts[2].parse()?,
     )))
-}
-
-fn build_proxy_v1(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> String {
-    match (peer.ip(), local.ip()) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            format!(
-                "PROXY TCP4 {} {} {} {}\r\n",
-                src,
-                dst,
-                peer.port(),
-                local.port()
-            )
-        }
-        (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            format!(
-                "PROXY TCP6 {} {} {} {}\r\n",
-                src,
-                dst,
-                peer.port(),
-                local.port()
-            )
-        }
-        _ => "PROXY UNKNOWN\r\n".to_string(),
-    }
 }
 
 #[cfg(test)]

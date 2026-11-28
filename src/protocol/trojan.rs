@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -225,6 +225,8 @@ impl TrojanHandler {
             }
         };
 
+        let _online_guard = stats.as_ref().and_then(|s| s.track_online(&client.email));
+
         match cmd {
             TrojanCommand::Tcp(orig_dest) => {
                 let (mut stream, sniffed) = sniff_stream(stream, &self.sniffing).await;
@@ -232,9 +234,11 @@ impl TrojanHandler {
                 let mut dial_dest = orig_dest;
                 let sniffed_proto = sniffed.as_ref().map(|s| s.protocol.as_str());
                 if let Some(ref s) = sniffed {
-                    route_dest.address = Address::Domain(s.domain.clone());
-                    if !self.sniffing.route_only {
-                        dial_dest.address = Address::Domain(s.domain.clone());
+                    if !s.domain.is_empty() {
+                        route_dest.address = Address::Domain(s.domain.clone());
+                        if !self.sniffing.route_only {
+                            dial_dest.address = Address::Domain(s.domain.clone());
+                        }
                     }
                 }
 
@@ -449,25 +453,13 @@ async fn run_fallback<S: AsyncRead + AsyncWrite + Unpin>(
         .with_context(|| format!("failed to connect to Trojan fallback '{dest}'"))?;
     let _ = backend.set_nodelay(true);
 
-    if fallback.xver == 1 {
-        let hdr = match (meta.peer_addr.ip(), meta.local_addr.ip()) {
-            (IpAddr::V4(s), IpAddr::V4(d)) => format!(
-                "PROXY TCP4 {} {} {} {}\r\n",
-                s,
-                d,
-                meta.peer_addr.port(),
-                meta.local_addr.port()
-            ),
-            (IpAddr::V6(s), IpAddr::V6(d)) => format!(
-                "PROXY TCP6 {} {} {} {}\r\n",
-                s,
-                d,
-                meta.peer_addr.port(),
-                meta.local_addr.port()
-            ),
-            _ => "PROXY UNKNOWN\r\n".to_string(),
-        };
-        backend.write_all(hdr.as_bytes()).await?;
+    if fallback.xver == 1 || fallback.xver == 2 {
+        let hdr = crate::transport::proxy_proto::encode_proxy_protocol(
+            fallback.xver,
+            meta.peer_addr,
+            meta.local_addr,
+        );
+        backend.write_all(&hdr).await?;
     }
     if !recorded.is_empty() {
         backend.write_all(recorded).await?;

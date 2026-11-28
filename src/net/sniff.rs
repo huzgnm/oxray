@@ -12,6 +12,7 @@ const SNIFF_MAX_PEEK: usize = 2048;
 pub enum SniffedProtocol {
     Http,
     Tls,
+    BitTorrent,
 }
 
 impl SniffedProtocol {
@@ -19,6 +20,7 @@ impl SniffedProtocol {
         match self {
             SniffedProtocol::Http => "http",
             SniffedProtocol::Tls => "tls",
+            SniffedProtocol::BitTorrent => "bittorrent",
         }
     }
 }
@@ -26,11 +28,12 @@ impl SniffedProtocol {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SniffOutcome {
     pub protocol: SniffedProtocol,
+    /// Extracted domain (for HTTP/TLS), or empty string for non-domain protocols like BitTorrent.
     pub domain: String,
 }
 
 /// Peeks initial bytes from `stream` (without consuming them from the downstream relay)
-/// and attempts to extract a TLS SNI or HTTP `Host` header.
+/// and attempts to extract TLS SNI, HTTP `Host`, or BitTorrent peer/tracker signatures.
 pub async fn sniff_stream<S: AsyncRead + Unpin>(
     mut stream: S,
     cfg: &SniffingConfig,
@@ -57,6 +60,10 @@ pub async fn sniff_stream<S: AsyncRead + Unpin>(
 
 /// Pure sniffer over an already-peeked initial payload slice.
 pub fn sniff_bytes(data: &[u8], allowed_overrides: &[String]) -> Option<SniffOutcome> {
+    let allow_bt = allowed_overrides.is_empty()
+        || allowed_overrides
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case("bittorrent") || p.eq_ignore_ascii_case("bt"));
     let allow_tls = allowed_overrides.is_empty()
         || allowed_overrides
             .iter()
@@ -65,6 +72,13 @@ pub fn sniff_bytes(data: &[u8], allowed_overrides: &[String]) -> Option<SniffOut
         || allowed_overrides
             .iter()
             .any(|p| p.eq_ignore_ascii_case("http"));
+
+    if allow_bt && sniff_bittorrent(data) {
+        return Some(SniffOutcome {
+            protocol: SniffedProtocol::BitTorrent,
+            domain: String::new(),
+        });
+    }
 
     if allow_tls {
         if let Some(sni) = sniff_tls_sni(data) {
@@ -87,6 +101,23 @@ pub fn sniff_bytes(data: &[u8], allowed_overrides: &[String]) -> Option<SniffOut
     None
 }
 
+/// Detects BitTorrent peer wire handshake (`\x13BitTorrent protocol`) and HTTP tracker announce requests.
+pub fn sniff_bittorrent(buf: &[u8]) -> bool {
+    if buf.len() >= 20 && buf[0] == 19 && &buf[1..20] == b"BitTorrent protocol" {
+        return true;
+    }
+    if buf.starts_with(b"GET ") {
+        if let Ok(text) = std::str::from_utf8(buf) {
+            if let Some(first_line) = text.split("\r\n").next() {
+                if first_line.contains("info_hash=") && first_line.contains("peer_id=") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Extracts SNI from a TLS ClientHello record (`0x16 0x03 0x01..0x03 ...`).
 pub fn sniff_tls_sni(buf: &[u8]) -> Option<String> {
     if buf.len() < 43 || buf[0] != 0x16 || buf[1] != 0x03 || buf[2] > 0x04 {
@@ -98,7 +129,7 @@ pub fn sniff_tls_sni(buf: &[u8]) -> Option<String> {
         return None;
     }
 
-    let mut pos = 4 + 2 + 32; // handshake hdr + legacy_version + random
+    let mut pos = 4 + 2 + 32;
     if pos >= payload.len() {
         return None;
     }
@@ -181,7 +212,6 @@ pub fn sniff_http_host(buf: &[u8]) -> Option<String> {
                 if raw.is_empty() {
                     return None;
                 }
-                // Strip optional `:port` (preserving bracketed IPv6 if any)
                 let host = if raw.starts_with('[') {
                     raw.split(']').next().unwrap_or(raw).trim_start_matches('[')
                 } else {
@@ -199,6 +229,20 @@ pub fn sniff_http_host(buf: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sniffs_bittorrent_peer_handshake_and_tracker() {
+        let mut bt = vec![19u8];
+        bt.extend_from_slice(b"BitTorrent protocol");
+        bt.extend_from_slice(&[0u8; 48]);
+        let out = sniff_bytes(&bt, &["http".into(), "tls".into(), "bittorrent".into()]).unwrap();
+        assert_eq!(out.protocol, SniffedProtocol::BitTorrent);
+
+        let tracker =
+            b"GET /announce?info_hash=1234&peer_id=5678 HTTP/1.1\r\nHost: tracker.test\r\n\r\n";
+        let out2 = sniff_bytes(tracker, &["http".into(), "bittorrent".into()]).unwrap();
+        assert_eq!(out2.protocol, SniffedProtocol::BitTorrent);
+    }
 
     #[test]
     fn sniffs_http_host_header() {
@@ -223,10 +267,10 @@ mod tests {
 
         let mut ch_body = Vec::new();
         ch_body.extend_from_slice(&[0x03, 0x03]);
-        ch_body.extend_from_slice(&[0xaa; 32]); // random
-        ch_body.push(0); // session_id len
-        ch_body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suite
-        ch_body.extend_from_slice(&[0x01, 0x00]); // compression
+        ch_body.extend_from_slice(&[0xaa; 32]);
+        ch_body.push(0);
+        ch_body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        ch_body.extend_from_slice(&[0x01, 0x00]);
         ch_body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
         ch_body.extend_from_slice(&ext);
 

@@ -43,7 +43,7 @@ impl ApiBody {
 
     fn grpc(proto_payload: &[u8], grpc_status: u32) -> Self {
         let mut framed = Vec::with_capacity(5 + proto_payload.len());
-        framed.push(0x00); // uncompressed
+        framed.push(0x00);
         framed.extend_from_slice(&(proto_payload.len() as u32).to_be_bytes());
         framed.extend_from_slice(proto_payload);
 
@@ -140,7 +140,12 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
         return handle_grpc_stats(req, &path, &ctx).await;
     }
 
-    // --- 2. JSON REST Management API (/api/v1/...) ---
+    // --- 2. Xray-compatible gRPC HandlerService over HTTP/2 (3x-ui / Marzban / XrayR) ---
+    if method == Method::POST && path.starts_with("/xray.app.proxyman.command.HandlerService/") {
+        return handle_grpc_handler(req, &path, &ctx).await;
+    }
+
+    // --- 3. JSON REST Management API (/api/v1/...) ---
     match (method, path.as_str()) {
         (Method::GET, "/api/v1/stats") => {
             let mut pattern = String::new();
@@ -218,9 +223,7 @@ struct StatJson {
 #[derive(Deserialize)]
 struct AddUserRequest {
     email: String,
-    /// UUID for VLESS clients
     id: Option<String>,
-    /// Password for Trojan clients
     password: Option<String>,
     #[serde(default)]
     level: u32,
@@ -359,7 +362,7 @@ fn json_response(status: StatusCode, body: &serde_json::Value) -> Response<ApiBo
         .unwrap()
 }
 
-// ---------- Zero-protoc Xray gRPC StatsService codec ----------
+// ---------- Zero-protoc Xray gRPC StatsService ----------
 
 async fn handle_grpc_stats(
     req: Request<Incoming>,
@@ -370,18 +373,7 @@ async fn handle_grpc_stats(
         Ok(b) => b.to_bytes(),
         Err(_) => return grpc_response(&[], 13),
     };
-
-    // Unwrap 5-byte gRPC length-prefixed message frame
-    let msg = if raw.len() >= 5 {
-        let len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
-        if raw.len() >= 5 + len {
-            &raw[5..5 + len]
-        } else {
-            &[]
-        }
-    } else {
-        &[]
-    };
+    let msg = unwrap_grpc_frame(&raw);
 
     match path {
         "/xray.app.stats.command.StatsService/GetStats" => {
@@ -393,8 +385,16 @@ async fn handle_grpc_stats(
                     encode_pb_bytes(1, &stat_pb, &mut resp);
                     grpc_response(&resp, 0)
                 }
-                None => grpc_response(&[], 5), // gRPC NOT_FOUND
+                None => grpc_response(&[], 5),
             }
+        }
+        "/xray.app.stats.command.StatsService/GetStatsOnline" => {
+            let (name, _reset) = decode_name_reset_request(msg);
+            let val = ctx.stats.get_online(&name);
+            let stat_pb = encode_stat(&name, val);
+            let mut resp = Vec::new();
+            encode_pb_bytes(1, &stat_pb, &mut resp);
+            grpc_response(&resp, 0)
         }
         "/xray.app.stats.command.StatsService/QueryStats" => {
             let (pattern, reset) = decode_name_reset_request(msg);
@@ -407,12 +407,140 @@ async fn handle_grpc_stats(
         }
         "/xray.app.stats.command.StatsService/GetSysStats" => {
             let mut resp = Vec::new();
-            // Field 10: uint32 Uptime
             encode_pb_varint_field(10, ctx.stats.uptime_secs() as u64, &mut resp);
             grpc_response(&resp, 0)
         }
-        _ => grpc_response(&[], 12), // UNIMPLEMENTED
+        _ => grpc_response(&[], 12),
     }
+}
+
+// ---------- Zero-protoc Xray gRPC HandlerService ----------
+
+async fn handle_grpc_handler(
+    req: Request<Incoming>,
+    path: &str,
+    ctx: &ApiContext,
+) -> Response<ApiBody> {
+    let raw = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(_) => return grpc_response(&[], 13),
+    };
+    let msg = unwrap_grpc_frame(&raw);
+
+    match path {
+        "/xray.app.proxyman.command.HandlerService/AlterInbound" => {
+            let (tag, op_type, op_val) = decode_alter_inbound_request(msg);
+            let Some(proto) = ctx.inbounds.get(&tag) else {
+                return grpc_response(&[], 5); // NOT_FOUND
+            };
+
+            if op_type.ends_with("AddUserOperation") {
+                let Some((level, email, acc_type, acc_val)) = decode_add_user_operation(op_val)
+                else {
+                    return grpc_response(&[], 3); // INVALID_ARGUMENT
+                };
+                match proto {
+                    InboundProtocol::Vless(h) => {
+                        if !acc_type.contains("vless") {
+                            return grpc_response(&[], 3);
+                        }
+                        let (id_str, flow) = decode_vless_account(acc_val);
+                        let Ok(uuid) = Uuid::parse_str(&id_str) else {
+                            return grpc_response(&[], 3);
+                        };
+                        if h.add_user(uuid, email, level, flow).is_err() {
+                            return grpc_response(&[], 13);
+                        }
+                        grpc_response(&[], 0)
+                    }
+                    InboundProtocol::Trojan(h) => {
+                        if !acc_type.contains("trojan") {
+                            return grpc_response(&[], 3);
+                        }
+                        let password = decode_trojan_account(acc_val);
+                        if h.add_user(&password, email, level).is_err() {
+                            return grpc_response(&[], 3);
+                        }
+                        grpc_response(&[], 0)
+                    }
+                    InboundProtocol::Shadowsocks(h) => {
+                        // xray.proxy.shadowsocks_2022.Account { string key = 1 } (also accept
+                        // xray.proxy.shadowsocks.Account { string password = 1 }).
+                        if !acc_type.contains("shadowsocks") {
+                            return grpc_response(&[], 3);
+                        }
+                        let key = decode_first_string(acc_val);
+                        if h.add_user(&key, email).is_err() {
+                            return grpc_response(&[], 3);
+                        }
+                        grpc_response(&[], 0)
+                    }
+                }
+            } else if op_type.ends_with("RemoveUserOperation") {
+                let email = decode_first_string(op_val);
+                let removed = match proto {
+                    InboundProtocol::Vless(h) => h.remove_user_by_email(&email),
+                    InboundProtocol::Trojan(h) => h.remove_user_by_email(&email),
+                    InboundProtocol::Shadowsocks(h) => h.remove_user_by_email(&email),
+                };
+                if removed {
+                    grpc_response(&[], 0)
+                } else {
+                    grpc_response(&[], 5)
+                }
+            } else {
+                grpc_response(&[], 12) // UNIMPLEMENTED
+            }
+        }
+        "/xray.app.proxyman.command.HandlerService/GetInboundUsersCount" => {
+            let tag = decode_first_string(msg);
+            let Some(proto) = ctx.inbounds.get(&tag) else {
+                return grpc_response(&[], 5);
+            };
+            let count = match proto {
+                InboundProtocol::Vless(h) => h.list_user_emails().len() as u64,
+                InboundProtocol::Trojan(h) => h.list_user_emails().len() as u64,
+                InboundProtocol::Shadowsocks(h) => h.list_user_emails().len() as u64,
+            };
+            let mut resp = Vec::new();
+            encode_pb_varint_field(1, count, &mut resp);
+            grpc_response(&resp, 0)
+        }
+        "/xray.app.proxyman.command.HandlerService/GetInboundUsers" => {
+            // GetInboundUserRequest { string tag = 1; string email = 2; }
+            let tag = decode_string_field(msg, 1);
+            let wanted = decode_string_field(msg, 2);
+            let Some(proto) = ctx.inbounds.get(&tag) else {
+                return grpc_response(&[], 5);
+            };
+            let emails = match proto {
+                InboundProtocol::Vless(h) => h.list_user_emails(),
+                InboundProtocol::Trojan(h) => h.list_user_emails(),
+                InboundProtocol::Shadowsocks(h) => h.list_user_emails(),
+            };
+            let mut resp = Vec::new();
+            for email in emails
+                .into_iter()
+                .filter(|e| wanted.is_empty() || *e == wanted)
+            {
+                let mut user_pb = Vec::new();
+                encode_pb_bytes(2, email.as_bytes(), &mut user_pb);
+                encode_pb_bytes(1, &user_pb, &mut resp);
+            }
+            grpc_response(&resp, 0)
+        }
+        _ => grpc_response(&[], 12),
+    }
+}
+
+fn unwrap_grpc_frame(raw: &[u8]) -> &[u8] {
+    if raw.len() >= 5 {
+        let len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+        if raw.len() >= 5 + len {
+            return &raw[5..5 + len];
+        }
+    }
+    &[]
 }
 
 fn grpc_response(proto_payload: &[u8], grpc_status: u32) -> Response<ApiBody> {
@@ -423,7 +551,8 @@ fn grpc_response(proto_payload: &[u8], grpc_status: u32) -> Response<ApiBody> {
         .unwrap()
 }
 
-/// Encodes `xray.app.stats.command.QueryStatsRequest` (field 1 string pattern, field 2 bool reset).
+// ---------- Public Protobuf Helpers (used by CLI & integration tests) ----------
+
 pub fn encode_query_stats_request(pattern: &str, reset: bool) -> Vec<u8> {
     let mut out = Vec::new();
     if !pattern.is_empty() {
@@ -435,7 +564,6 @@ pub fn encode_query_stats_request(pattern: &str, reset: bool) -> Vec<u8> {
     out
 }
 
-/// Decodes `xray.app.stats.command.QueryStatsResponse` into `(name, value)` pairs.
 pub fn decode_query_stats_response(mut buf: &[u8]) -> Vec<(String, i64)> {
     let mut out = Vec::new();
     while !buf.is_empty() {
@@ -471,6 +599,317 @@ pub fn decode_query_stats_response(mut buf: &[u8]) -> Vec<(String, i64)> {
         }
     }
     out
+}
+
+pub fn encode_alter_inbound_add_vless(
+    inbound_tag: &str,
+    email: &str,
+    uuid: &str,
+    flow: &str,
+) -> Vec<u8> {
+    // xray.proxy.vless.Account { string id = 1; string flow = 2; }
+    let mut acct = Vec::new();
+    encode_pb_bytes(1, uuid.as_bytes(), &mut acct);
+    if !flow.is_empty() {
+        encode_pb_bytes(2, flow.as_bytes(), &mut acct);
+    }
+    let typed_acct = encode_typed_message("xray.proxy.vless.Account", &acct);
+
+    // xray.common.protocol.User { uint32 level = 1; string email = 2; TypedMessage account = 3; }
+    let mut user = Vec::new();
+    encode_pb_bytes(2, email.as_bytes(), &mut user);
+    encode_pb_bytes(3, &typed_acct, &mut user);
+
+    // AddUserOperation { User user = 1; }
+    let mut op = Vec::new();
+    encode_pb_bytes(1, &user, &mut op);
+    let typed_op = encode_typed_message("xray.app.proxyman.command.AddUserOperation", &op);
+
+    // AlterInboundRequest { string tag = 1; TypedMessage operation = 2; }
+    let mut req = Vec::new();
+    encode_pb_bytes(1, inbound_tag.as_bytes(), &mut req);
+    encode_pb_bytes(2, &typed_op, &mut req);
+    req
+}
+
+pub fn encode_alter_inbound_remove_user(inbound_tag: &str, email: &str) -> Vec<u8> {
+    let mut op = Vec::new();
+    encode_pb_bytes(1, email.as_bytes(), &mut op);
+    let typed_op = encode_typed_message("xray.app.proxyman.command.RemoveUserOperation", &op);
+
+    let mut req = Vec::new();
+    encode_pb_bytes(1, inbound_tag.as_bytes(), &mut req);
+    encode_pb_bytes(2, &typed_op, &mut req);
+    req
+}
+
+pub fn encode_get_inbound_users_count_request(inbound_tag: &str) -> Vec<u8> {
+    let mut req = Vec::new();
+    encode_pb_bytes(1, inbound_tag.as_bytes(), &mut req);
+    req
+}
+
+pub fn decode_single_varint_field1(mut buf: &[u8]) -> Option<u64> {
+    while !buf.is_empty() {
+        let (tag, n) = decode_varint(buf)?;
+        buf = &buf[n..];
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        if wire == 0 {
+            let (v, vn) = decode_varint(buf)?;
+            buf = &buf[vn..];
+            if field == 1 {
+                return Some(v);
+            }
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+// ---------- Internal Protobuf Decoders ----------
+
+fn encode_typed_message(type_name: &str, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(type_name.len() + value.len() + 8);
+    encode_pb_bytes(1, type_name.as_bytes(), &mut out);
+    encode_pb_bytes(2, value, &mut out);
+    out
+}
+
+fn decode_typed_message(mut buf: &[u8]) -> (String, &[u8]) {
+    let mut type_name = String::new();
+    let mut val: &[u8] = &[];
+    while !buf.is_empty() {
+        let Some((tag, n)) = decode_varint(buf) else {
+            break;
+        };
+        buf = &buf[n..];
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        if wire == 2 {
+            let Some((len, ln)) = decode_varint(buf) else {
+                break;
+            };
+            buf = &buf[ln..];
+            let len = len as usize;
+            if buf.len() < len {
+                break;
+            }
+            if field == 1 {
+                type_name = String::from_utf8_lossy(&buf[..len]).into_owned();
+            } else if field == 2 {
+                val = &buf[..len];
+            }
+            buf = &buf[len..];
+        } else if wire == 0 {
+            let Some((_, vn)) = decode_varint(buf) else {
+                break;
+            };
+            buf = &buf[vn..];
+        } else {
+            break;
+        }
+    }
+    (type_name, val)
+}
+
+fn decode_alter_inbound_request(mut buf: &[u8]) -> (String, String, &[u8]) {
+    let mut inbound_tag = String::new();
+    let mut op_raw: &[u8] = &[];
+    while !buf.is_empty() {
+        let Some((tag, n)) = decode_varint(buf) else {
+            break;
+        };
+        buf = &buf[n..];
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        if wire == 2 {
+            let Some((len, ln)) = decode_varint(buf) else {
+                break;
+            };
+            buf = &buf[ln..];
+            let len = len as usize;
+            if buf.len() < len {
+                break;
+            }
+            if field == 1 {
+                inbound_tag = String::from_utf8_lossy(&buf[..len]).into_owned();
+            } else if field == 2 {
+                op_raw = &buf[..len];
+            }
+            buf = &buf[len..];
+        } else {
+            break;
+        }
+    }
+    let (op_type, op_val) = decode_typed_message(op_raw);
+    (inbound_tag, op_type, op_val)
+}
+
+fn decode_add_user_operation(mut buf: &[u8]) -> Option<(u32, String, String, &[u8])> {
+    let mut user_raw: &[u8] = &[];
+    while !buf.is_empty() {
+        let (tag, n) = decode_varint(buf)?;
+        buf = &buf[n..];
+        if (tag & 0x07) == 2 {
+            let (len, ln) = decode_varint(buf)?;
+            buf = &buf[ln..];
+            let len = len as usize;
+            if buf.len() < len {
+                return None;
+            }
+            if (tag >> 3) == 1 {
+                user_raw = &buf[..len];
+            }
+            buf = &buf[len..];
+        } else {
+            break;
+        }
+    }
+    if user_raw.is_empty() {
+        return None;
+    }
+
+    let mut level = 0u32;
+    let mut email = String::new();
+    let mut acct_raw: &[u8] = &[];
+    let mut u = user_raw;
+    while !u.is_empty() {
+        let (tag, n) = decode_varint(u)?;
+        u = &u[n..];
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        match wire {
+            0 => {
+                let (v, vn) = decode_varint(u)?;
+                u = &u[vn..];
+                if field == 1 {
+                    level = v as u32;
+                }
+            }
+            2 => {
+                let (len, ln) = decode_varint(u)?;
+                u = &u[ln..];
+                let len = len as usize;
+                if u.len() < len {
+                    return None;
+                }
+                if field == 2 {
+                    email = String::from_utf8_lossy(&u[..len]).into_owned();
+                } else if field == 3 {
+                    acct_raw = &u[..len];
+                }
+                u = &u[len..];
+            }
+            _ => break,
+        }
+    }
+    let (acc_type, acc_val) = decode_typed_message(acct_raw);
+    Some((level, email, acc_type, acc_val))
+}
+
+fn decode_vless_account(mut buf: &[u8]) -> (String, String) {
+    let mut id = String::new();
+    let mut flow = String::new();
+    while !buf.is_empty() {
+        let Some((tag, n)) = decode_varint(buf) else {
+            break;
+        };
+        buf = &buf[n..];
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        if wire == 2 {
+            let Some((len, ln)) = decode_varint(buf) else {
+                break;
+            };
+            buf = &buf[ln..];
+            let len = len as usize;
+            if buf.len() < len {
+                break;
+            }
+            if field == 1 {
+                id = String::from_utf8_lossy(&buf[..len]).into_owned();
+            } else if field == 2 {
+                flow = String::from_utf8_lossy(&buf[..len]).into_owned();
+            }
+            buf = &buf[len..];
+        } else {
+            break;
+        }
+    }
+    (id, flow)
+}
+
+/// Returns string field `field` of a protobuf message, or "" when absent.
+fn decode_string_field(mut buf: &[u8], field: u64) -> String {
+    while !buf.is_empty() {
+        let Some((tag, n)) = decode_varint(buf) else {
+            break;
+        };
+        buf = &buf[n..];
+        match tag & 0x07 {
+            2 => {
+                let Some((len, ln)) = decode_varint(buf) else {
+                    break;
+                };
+                buf = &buf[ln..];
+                let len = len as usize;
+                if buf.len() < len {
+                    break;
+                }
+                if tag >> 3 == field {
+                    return String::from_utf8_lossy(&buf[..len]).into_owned();
+                }
+                buf = &buf[len..];
+            }
+            0 => {
+                let Some((_, vn)) = decode_varint(buf) else {
+                    break;
+                };
+                buf = &buf[vn..];
+            }
+            _ => break,
+        }
+    }
+    String::new()
+}
+
+fn decode_trojan_account(buf: &[u8]) -> String {
+    decode_first_string(buf)
+}
+
+fn decode_first_string(mut buf: &[u8]) -> String {
+    while !buf.is_empty() {
+        let Some((tag, n)) = decode_varint(buf) else {
+            break;
+        };
+        buf = &buf[n..];
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        if wire == 2 {
+            let Some((len, ln)) = decode_varint(buf) else {
+                break;
+            };
+            buf = &buf[ln..];
+            let len = len as usize;
+            if buf.len() < len {
+                break;
+            }
+            if field == 1 {
+                return String::from_utf8_lossy(&buf[..len]).into_owned();
+            }
+            buf = &buf[len..];
+        } else if wire == 0 {
+            let Some((_, vn)) = decode_varint(buf) else {
+                break;
+            };
+            buf = &buf[vn..];
+        } else {
+            break;
+        }
+    }
+    String::new()
 }
 
 fn decode_name_reset_request(mut buf: &[u8]) -> (String, bool) {
