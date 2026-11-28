@@ -1,6 +1,6 @@
 pub mod jsonc;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
@@ -15,11 +15,29 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub struct XrayConfig {
     pub log: Option<LogConfig>,
+    pub stats: Option<serde_json::Value>,
+    pub api: Option<ApiConfig>,
     #[serde(default)]
     pub inbounds: Vec<InboundConfig>,
     #[serde(default)]
     pub outbounds: Vec<OutboundConfig>,
     pub routing: Option<RoutingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiConfig {
+    #[serde(default = "default_api_tag")]
+    pub tag: String,
+    /// Optional direct bind address (`127.0.0.1:10085`). If omitted, oxray looks for a
+    /// `dokodemo-door` inbound matching `api.tag` (or routed to `api.tag`).
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub services: Vec<String>,
+}
+
+fn default_api_tag() -> String {
+    "api".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -40,6 +58,18 @@ pub struct InboundConfig {
     #[serde(default)]
     pub settings: serde_json::Value,
     pub stream_settings: Option<StreamSettings>,
+    pub sniffing: Option<SniffingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SniffingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub dest_override: Vec<String>,
+    #[serde(default)]
+    pub route_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,7 +98,7 @@ pub struct VlessInboundSettings {
     pub clients: Vec<VlessClientConfig>,
     pub decryption: Option<String>,
     #[serde(default)]
-    pub fallbacks: Vec<VlessFallbackConfig>,
+    pub fallbacks: Vec<FallbackConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -84,7 +114,50 @@ pub struct VlessClientConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VlessFallbackConfig {
+pub struct TrojanInboundSettings {
+    #[serde(default)]
+    pub clients: Vec<TrojanClientConfig>,
+    #[serde(default)]
+    pub fallbacks: Vec<FallbackConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrojanClientConfig {
+    pub password: String,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub level: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowsocksInboundSettings {
+    pub method: String,
+    /// Single-user PSK, or the server identity PSK (iPSK) when `clients` is set.
+    pub password: String,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub level: u32,
+    pub network: Option<String>,
+    /// Multi-user mode (SIP023 identity headers), as configured by 3x-ui and Marzban.
+    #[serde(default)]
+    pub clients: Vec<ShadowsocksClientConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowsocksClientConfig {
+    /// The user's PSK (uPSK), standard base64, same length as the method key.
+    pub password: String,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub level: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FallbackConfig {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -95,6 +168,9 @@ pub struct VlessFallbackConfig {
     #[serde(default)]
     pub xver: u8,
 }
+
+/// Alias preserved for compatibility with earlier module imports.
+pub type VlessFallbackConfig = FallbackConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -272,6 +348,8 @@ pub struct RoutingRule {
     pub domain: Vec<String>,
     #[serde(default)]
     pub ip: Vec<String>,
+    #[serde(default)]
+    pub protocol: Vec<String>,
     pub port: Option<PortRuleSpec>,
     pub network: Option<String>,
     pub outbound_tag: String,
@@ -310,6 +388,8 @@ impl XrayConfig {
         if self.inbounds.is_empty() {
             bail!("config must define at least one inbound");
         }
+
+        let api_tag = self.api.as_ref().map(|a| a.tag.as_str());
 
         for (idx, inbound) in self.inbounds.iter().enumerate() {
             let tag = inbound
@@ -352,9 +432,32 @@ impl XrayConfig {
                         }
                     }
                 }
-                other => {
-                    bail!("{tag}: unsupported inbound protocol '{other}' (currently supported: vless)")
+                "trojan" => {
+                    let settings: TrojanInboundSettings =
+                        serde_json::from_value(inbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid trojan settings"))?;
+                    if settings.clients.is_empty() {
+                        bail!("{tag}: trojan inbound must have at least one client");
+                    }
+                    for c in &settings.clients {
+                        if c.password.is_empty() {
+                            bail!("{tag}: trojan client password must not be empty");
+                        }
+                    }
                 }
+                "shadowsocks" => {
+                    let settings: ShadowsocksInboundSettings =
+                        serde_json::from_value(inbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid shadowsocks settings"))?;
+                    crate::protocol::shadowsocks::validate_settings(&settings)
+                        .with_context(|| format!("{tag}: invalid shadowsocks 2022 settings"))?;
+                }
+                "dokodemo-door" if api_tag == Some(tag.as_str()) => {
+                    // API listener inbound in standard Xray-core config format
+                }
+                other => bail!(
+                    "{tag}: unsupported inbound protocol '{other}' (currently supported: vless, trojan, shadowsocks)"
+                ),
             }
 
             if let Some(stream) = &inbound.stream_settings {
@@ -405,6 +508,10 @@ impl XrayConfig {
             }
         }
 
+        let mut outbound_tags = HashSet::with_capacity(self.outbounds.len() + 1);
+        if let Some(tag) = api_tag {
+            outbound_tags.insert(tag.to_string());
+        }
         for (idx, outbound) in self.outbounds.iter().enumerate() {
             let tag = outbound
                 .tag
@@ -416,15 +523,12 @@ impl XrayConfig {
                     "{tag}: unsupported outbound protocol '{proto}' (currently supported: freedom, blackhole)"
                 );
             }
+            outbound_tags.insert(tag);
         }
 
         if let Some(routing) = &self.routing {
             for (idx, rule) in routing.rules.iter().enumerate() {
-                let known = self
-                    .outbounds
-                    .iter()
-                    .any(|o| o.tag.as_deref() == Some(rule.outbound_tag.as_str()));
-                if !known {
+                if !outbound_tags.contains(&rule.outbound_tag) {
                     bail!(
                         "routing.rules[{idx}]: unknown outboundTag '{}'",
                         rule.outbound_tag

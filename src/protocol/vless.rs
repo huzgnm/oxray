@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -9,14 +10,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
-use crate::config::{VlessFallbackConfig, VlessInboundSettings};
+use crate::config::{FallbackConfig, SniffingConfig, VlessInboundSettings};
 use crate::net::addr::{Address, Destination};
 use crate::net::idle::{
     copy_bidirectional_idle, ActivityTimer, CONN_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT,
 };
+use crate::net::sniff::sniff_stream;
 use crate::protocol::mux::serve_mux;
 use crate::protocol::vision::{relay_vless_vision, FLOW_VISION, FLOW_VISION_UDP443};
 use crate::router::Router;
+use crate::stats::{CountingStream, StatsRegistry, TrafficCounter};
 use crate::transport::{ConnectionMeta, IntoXtls};
 
 pub const VLESS_VERSION: u8 = 0x00;
@@ -39,11 +42,12 @@ pub struct VlessClient {
     pub flow: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct VlessHandler {
     pub tag: String,
-    clients: HashMap<[u8; 16], VlessClient>,
-    fallbacks: Vec<VlessFallbackConfig>,
+    clients: RwLock<HashMap<[u8; 16], VlessClient>>,
+    fallbacks: Vec<FallbackConfig>,
+    sniffing: SniffingConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +82,11 @@ pub enum VlessParseError {
 }
 
 impl VlessHandler {
-    pub fn from_settings(tag: String, settings: VlessInboundSettings) -> Result<Self> {
+    pub fn from_settings(
+        tag: String,
+        settings: VlessInboundSettings,
+        sniffing: SniffingConfig,
+    ) -> Result<Self> {
         let mut clients = HashMap::with_capacity(settings.clients.len());
         for c in settings.clients {
             let uuid = Uuid::parse_str(&c.id)
@@ -97,25 +105,58 @@ impl VlessHandler {
 
         Ok(Self {
             tag,
-            clients,
+            clients: RwLock::new(clients),
             fallbacks: settings.fallbacks,
+            sniffing,
         })
     }
 
-    pub fn authenticate(&self, uuid_bytes: &[u8; 16]) -> Option<&VlessClient> {
-        self.clients.get(uuid_bytes)
+    pub fn add_user(&self, uuid: Uuid, email: String, level: u32, flow: String) -> Result<()> {
+        let mut guard = self
+            .clients
+            .write()
+            .map_err(|_| anyhow!("VLESS client lock poisoned"))?;
+        guard.insert(
+            *uuid.as_bytes(),
+            VlessClient {
+                uuid,
+                email,
+                level,
+                flow,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn remove_user_by_email(&self, email: &str) -> bool {
+        if let Ok(mut guard) = self.clients.write() {
+            let before = guard.len();
+            guard.retain(|_, c| c.email != email);
+            return guard.len() < before;
+        }
+        false
+    }
+
+    pub fn list_user_emails(&self) -> Vec<String> {
+        self.clients
+            .read()
+            .map(|g| g.values().map(|c| c.email.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn authenticate(&self, uuid_bytes: &[u8; 16]) -> Option<VlessClient> {
+        self.clients.read().ok()?.get(uuid_bytes).cloned()
     }
 
     /// Selects the most specific fallback matching TLS SNI (`name`) and `alpn`,
     /// following Xray-core's fallback priority order.
-    pub fn select_fallback(&self, meta: &ConnectionMeta) -> Option<&VlessFallbackConfig> {
+    pub fn select_fallback(&self, meta: &ConnectionMeta) -> Option<&FallbackConfig> {
         if self.fallbacks.is_empty() {
             return None;
         }
         let sni = meta.sni.as_deref().unwrap_or("");
         let alpn = meta.alpn.as_deref().unwrap_or("");
 
-        // 1. Exact name + exact alpn
         if !sni.is_empty() && !alpn.is_empty() {
             if let Some(fb) = self
                 .fallbacks
@@ -125,7 +166,6 @@ impl VlessHandler {
                 return Some(fb);
             }
         }
-        // 2. Exact name + default alpn
         if !sni.is_empty() {
             if let Some(fb) = self.fallbacks.iter().find(|f| {
                 f.name.eq_ignore_ascii_case(sni) && f.alpn.is_empty() && f.path.is_empty()
@@ -133,7 +173,6 @@ impl VlessHandler {
                 return Some(fb);
             }
         }
-        // 3. Default name + exact alpn
         if !alpn.is_empty() {
             if let Some(fb) = self
                 .fallbacks
@@ -143,7 +182,6 @@ impl VlessHandler {
                 return Some(fb);
             }
         }
-        // 4. Default fallback
         self.fallbacks
             .iter()
             .find(|f| f.name.is_empty() && f.alpn.is_empty() && f.path.is_empty())
@@ -155,6 +193,7 @@ impl VlessHandler {
         mut stream: S,
         meta: ConnectionMeta,
         router: Arc<Router>,
+        stats: Option<Arc<StatsRegistry>>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + IntoXtls + Unpin + Send + 'static,
@@ -162,7 +201,7 @@ impl VlessHandler {
         let mut recorded = Vec::with_capacity(64);
         let header_res = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            read_request_header(&mut stream, &mut recorded, &self.clients),
+            read_request_header_with_auth(&mut stream, &mut recorded, |u| self.authenticate(u)),
         )
         .await;
         let Ok(header_res) = header_res else {
@@ -171,8 +210,8 @@ impl VlessHandler {
                 HANDSHAKE_TIMEOUT.as_secs()
             );
         };
-        let header = match header_res {
-            Ok(h) => h,
+        let (header, client) = match header_res {
+            Ok(pair) => pair,
             Err(err) => {
                 if let Some(fb) = self.select_fallback(&meta) {
                     tracing::debug!(
@@ -193,10 +232,6 @@ impl VlessHandler {
                 return Err(err.into());
             }
         };
-
-        let client = self
-            .authenticate(&header.uuid)
-            .ok_or_else(|| anyhow!("authenticated client disappeared"))?;
 
         // Same rules as Xray's VLESS inbound: a Vision user must use Vision for TCP, and a
         // non-Vision user cannot opt into it.
@@ -225,35 +260,73 @@ impl VlessHandler {
         };
 
         match header.command {
-            VlessCommand::Tcp(dest) => {
-                let outbound = router.route(&self.tag, &dest);
-                tracing::info!(
-                    inbound = %self.tag,
-                    user = %client.email,
-                    peer = %meta.peer_addr,
-                    dest = %dest,
-                    outbound = %outbound.tag(),
-                    vision = use_vision,
-                    "accepted VLESS TCP"
-                );
-
-                let mut remote = outbound.dial_tcp(&dest).await?;
-
+            VlessCommand::Tcp(orig_dest) => {
                 if use_vision {
+                    // Sniffing is skipped here: the first bytes are Vision padding, and the
+                    // stream must stay intact for the raw-TCP switch.
                     let Ok(parts) = stream.into_xtls() else {
                         bail!("XTLS Vision requires TLS or REALITY directly over TCP");
                     };
+                    let outbound = router.route(&self.tag, &orig_dest);
+                    tracing::info!(
+                        inbound = %self.tag,
+                        user = %client.email,
+                        peer = %meta.peer_addr,
+                        dest = %orig_dest,
+                        outbound = %outbound.tag(),
+                        vision = true,
+                        "accepted VLESS Vision TCP"
+                    );
+                    let counter = TrafficCounter::for_connection(
+                        stats.as_ref(),
+                        &self.tag,
+                        Some(&client.email),
+                        outbound.tag(),
+                    );
+                    let remote = CountingStream::new(outbound.dial_tcp(&orig_dest).await?, counter);
                     let (up, down) =
                         relay_vless_vision(parts, remote, header.uuid, header.version).await?;
                     tracing::debug!(
                         inbound = %self.tag,
                         user = %client.email,
-                        dest = %dest,
+                        dest = %orig_dest,
                         up_bytes = up,
                         down_bytes = down,
                         "closed VLESS Vision TCP session"
                     );
                 } else {
+                    let (mut stream, sniffed) = sniff_stream(stream, &self.sniffing).await;
+                    let mut route_dest = orig_dest.clone();
+                    let mut dial_dest = orig_dest;
+                    let sniffed_proto = sniffed.as_ref().map(|s| s.protocol.as_str());
+                    if let Some(ref s) = sniffed {
+                        route_dest.address = Address::Domain(s.domain.clone());
+                        if !self.sniffing.route_only {
+                            dial_dest.address = Address::Domain(s.domain.clone());
+                        }
+                    }
+
+                    let outbound =
+                        router.route_with_protocol(&self.tag, &route_dest, sniffed_proto);
+                    tracing::info!(
+                        inbound = %self.tag,
+                        user = %client.email,
+                        peer = %meta.peer_addr,
+                        dest = %dial_dest,
+                        outbound = %outbound.tag(),
+                        sniffed = ?sniffed_proto,
+                        "accepted VLESS TCP"
+                    );
+
+                    let counter = TrafficCounter::for_connection(
+                        stats.as_ref(),
+                        &self.tag,
+                        Some(&client.email),
+                        outbound.tag(),
+                    );
+                    let mut remote =
+                        CountingStream::new(outbound.dial_tcp(&dial_dest).await?, counter);
+
                     // Send VLESS v0 response header (version=0x00, addons_len=0x00)
                     stream.write_all(&[header.version, 0x00]).await?;
                     stream.flush().await?;
@@ -264,7 +337,7 @@ impl VlessHandler {
                     tracing::debug!(
                         inbound = %self.tag,
                         user = %client.email,
-                        dest = %dest,
+                        dest = %dial_dest,
                         up_bytes = up,
                         down_bytes = down,
                         "closed VLESS TCP session"
@@ -272,7 +345,6 @@ impl VlessHandler {
                 }
             }
             VlessCommand::Udp(dest) => {
-                // XTLS-Vision blocks UDP/443 (QUIC) unless client explicitly uses `xtls-rprx-vision-udp443`
                 if (header.flow == FLOW_VISION || client.flow == FLOW_VISION)
                     && dest.port == 443
                     && header.flow != FLOW_VISION_UDP443
@@ -292,11 +364,21 @@ impl VlessHandler {
                 );
 
                 let (udp_socket, target_addr) = outbound.dial_udp(&dest).await?;
-                relay_vless_udp(stream, header.version, udp_socket, target_addr).await?;
+                let counter = TrafficCounter::for_connection(
+                    stats.as_ref(),
+                    &self.tag,
+                    Some(&client.email),
+                    outbound.tag(),
+                );
+                let (up, down) =
+                    relay_vless_udp(stream, header.version, udp_socket, target_addr, counter)
+                        .await?;
                 tracing::debug!(
                     inbound = %self.tag,
                     user = %client.email,
                     dest = %dest,
+                    up_bytes = up,
+                    down_bytes = down,
                     "closed VLESS UDP session"
                 );
             }
@@ -320,6 +402,7 @@ impl VlessHandler {
                         self.tag.clone(),
                         client.email.clone(),
                         Arc::clone(&router),
+                        stats.clone(),
                         false,
                     );
                     let vision =
@@ -335,6 +418,7 @@ impl VlessHandler {
                         self.tag.clone(),
                         client.email.clone(),
                         Arc::clone(&router),
+                        stats.clone(),
                         true,
                     )
                     .await?;
@@ -346,8 +430,7 @@ impl VlessHandler {
     }
 }
 
-/// Reads and validates a VLESS v0 request header, recording every consumed byte in `recorded`
-/// so that fallback forwarding can replay the exact raw stream transparently.
+/// Reads and validates a VLESS v0 request header against a map of allowed clients.
 pub async fn read_request_header<S>(
     stream: &mut S,
     recorded: &mut Vec<u8>,
@@ -355,6 +438,20 @@ pub async fn read_request_header<S>(
 ) -> std::result::Result<VlessRequestHeader, VlessParseError>
 where
     S: AsyncRead + Unpin,
+{
+    let (hdr, _) =
+        read_request_header_with_auth(stream, recorded, |u| clients.get(u).cloned()).await?;
+    Ok(hdr)
+}
+
+async fn read_request_header_with_auth<S, F>(
+    stream: &mut S,
+    recorded: &mut Vec<u8>,
+    auth_fn: F,
+) -> std::result::Result<(VlessRequestHeader, VlessClient), VlessParseError>
+where
+    S: AsyncRead + Unpin,
+    F: Fn(&[u8; 16]) -> Option<VlessClient>,
 {
     let mut version_buf = [0u8; 1];
     read_exact_recorded(stream, recorded, &mut version_buf).await?;
@@ -365,11 +462,8 @@ where
 
     let mut uuid_bytes = [0u8; 16];
     read_exact_recorded(stream, recorded, &mut uuid_bytes).await?;
-    if !clients.contains_key(&uuid_bytes) {
-        return Err(VlessParseError::UnauthorizedUuid(Uuid::from_bytes(
-            uuid_bytes,
-        )));
-    }
+    let client = auth_fn(&uuid_bytes)
+        .ok_or_else(|| VlessParseError::UnauthorizedUuid(Uuid::from_bytes(uuid_bytes)))?;
 
     let mut addons_len_buf = [0u8; 1];
     read_exact_recorded(stream, recorded, &mut addons_len_buf).await?;
@@ -399,12 +493,15 @@ where
         other => return Err(VlessParseError::UnsupportedCommand(other)),
     };
 
-    Ok(VlessRequestHeader {
-        version,
-        uuid: uuid_bytes,
-        flow,
-        command,
-    })
+    Ok((
+        VlessRequestHeader {
+            version,
+            uuid: uuid_bytes,
+            flow,
+            command,
+        },
+        client,
+    ))
 }
 
 async fn read_port_and_address<S>(
@@ -441,7 +538,6 @@ where
             let mut ip = [0u8; 16];
             read_exact_recorded(stream, recorded, &mut ip).await?;
             let v6 = Ipv6Addr::from(ip);
-            // Treat ::ffff:a.b.c.d as IPv4 (like Xray) so IPv4 routing rules still apply.
             match v6.to_ipv4_mapped() {
                 Some(v4) => Address::Ipv4(v4),
                 None => Address::Ipv6(v6),
@@ -473,7 +569,6 @@ async fn read_exact_recorded<S: AsyncRead + Unpin>(
     Ok(())
 }
 
-/// Extracts protobuf field 1 (`string Flow`) from VLESS `Addons` bytes without external protobuf runtime.
 fn parse_addons_flow(data: &[u8]) -> String {
     let mut i = 0;
     while i < data.len() {
@@ -529,16 +624,16 @@ async fn relay_vless_udp<S>(
     version: u8,
     udp_socket: tokio::net::UdpSocket,
     target_addr: std::net::SocketAddr,
-) -> Result<()>
+    counter: TrafficCounter,
+) -> Result<(u64, u64)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (mut client_read, mut client_write) = tokio::io::split(stream);
     let activity = ActivityTimer::new();
+    let up_bytes = AtomicU64::new(0);
+    let down_bytes = AtomicU64::new(0);
 
-    // Each direction runs as one long-lived future. Racing whole loops (instead of
-    // individual reads inside a per-packet `select!`) guarantees a length prefix is
-    // never half-consumed and dropped when the other direction becomes ready first.
     let uplink = async {
         let mut len_buf = [0u8; 2];
         let mut buf = vec![0u8; u16::MAX as usize];
@@ -555,6 +650,8 @@ where
             client_read.read_exact(&mut buf[..pkt_len]).await?;
             activity.touch();
             udp_socket.send(&buf[..pkt_len]).await?;
+            up_bytes.fetch_add(pkt_len as u64, Ordering::Relaxed);
+            counter.add_up(pkt_len as u64);
         }
     };
 
@@ -565,7 +662,6 @@ where
         loop {
             let n = match udp_socket.recv(&mut buf).await {
                 Ok(n) => n,
-                // ICMP port-unreachable from an earlier datagram; keep the session alive.
                 Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
                 Err(e) => return Err(e),
             };
@@ -579,6 +675,8 @@ where
             frame.extend_from_slice(&buf[..n]);
             client_write.write_all(&frame).await?;
             client_write.flush().await?;
+            down_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            counter.add_down(n as u64);
         }
     };
 
@@ -592,14 +690,18 @@ where
     };
 
     let _ = client_write.shutdown().await;
-    result.map_err(Into::into)
+    result?;
+    Ok((
+        up_bytes.load(Ordering::Relaxed),
+        down_bytes.load(Ordering::Relaxed),
+    ))
 }
 
 async fn run_fallback<S>(
     mut client: S,
     recorded: &[u8],
     meta: &ConnectionMeta,
-    fallback: &VlessFallbackConfig,
+    fallback: &FallbackConfig,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -806,19 +908,22 @@ mod tests {
         let relay_addr = relay_sock.local_addr().unwrap();
 
         let (mut client, server_side) = tokio::io::duplex(4096);
-        let relay = tokio::spawn(relay_vless_udp(server_side, 0, relay_sock, target_addr));
+        let relay = tokio::spawn(relay_vless_udp(
+            server_side,
+            0,
+            relay_sock,
+            target_addr,
+            TrafficCounter::default(),
+        ));
 
-        // First byte of the length prefix for a 5-byte datagram.
         client.write_all(&[0x00]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // A downlink datagram arrives while the uplink prefix is still incomplete.
         target.send_to(b"noise", relay_addr).await.unwrap();
         let mut resp = [0u8; 9];
         client.read_exact(&mut resp).await.unwrap();
         assert_eq!(resp, [0, 0, 0, 5, b'n', b'o', b'i', b's', b'e']);
 
-        // Finish the uplink frame; it must reach the target intact.
         client.write_all(&[0x05]).await.unwrap();
         client.write_all(b"hello").await.unwrap();
         let mut buf = [0u8; 16];
@@ -829,6 +934,8 @@ mod tests {
         assert_eq!(&buf[..n], b"hello");
 
         drop(client);
-        relay.await.unwrap().unwrap();
+        let (up, down) = relay.await.unwrap().unwrap();
+        assert_eq!(up, 5);
+        assert_eq!(down, 5);
     }
 }

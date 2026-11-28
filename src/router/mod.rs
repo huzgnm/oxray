@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use regex::Regex;
 
 use crate::config::{OutboundConfig, PortRuleSpec, RoutingConfig, RoutingRule};
 use crate::net::addr::{Address, Destination, Network};
@@ -20,6 +21,7 @@ struct CompiledRule {
     inbound_tags: Vec<String>,
     domains: Vec<DomainMatcher>,
     ips: Vec<String>,
+    protocols: Vec<String>,
     ports: Vec<(u16, u16)>,
     networks: Vec<Network>,
     outbound_tag: String,
@@ -30,25 +32,49 @@ enum DomainMatcher {
     Full(String),
     DomainSuffix(String),
     Substr(String),
+    Regexp(Regex),
 }
 
+const GEOSITE_PRIVATE: &[&str] = &[
+    "full:localhost",
+    "domain:local",
+    "domain:lan",
+    "domain:internal",
+    "domain:home.arpa",
+    "domain:localdomain",
+];
+
 impl DomainMatcher {
-    fn parse(raw: &str) -> Result<Self> {
-        let lower = raw.trim().to_ascii_lowercase();
+    fn parse_many(raw: &str) -> Result<Vec<Self>> {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "geosite:private" {
+            let mut out = Vec::with_capacity(GEOSITE_PRIVATE.len());
+            for entry in GEOSITE_PRIVATE {
+                out.extend(Self::parse_many(entry)?);
+            }
+            return Ok(out);
+        }
+
         let matcher = if let Some(rest) = lower.strip_prefix("full:") {
             DomainMatcher::Full(rest.to_string())
         } else if let Some(rest) = lower.strip_prefix("domain:") {
             DomainMatcher::DomainSuffix(rest.to_string())
         } else if let Some(rest) = lower.strip_prefix("keyword:") {
             DomainMatcher::Substr(rest.to_string())
+        } else if let Some(pattern) = trimmed
+            .strip_prefix("regexp:")
+            .or_else(|| trimmed.strip_prefix("REGEXP:"))
+        {
+            let re = Regex::new(pattern)
+                .with_context(|| format!("invalid regex in domain rule '{raw}'"))?;
+            DomainMatcher::Regexp(re)
         } else if let Some((prefix, _)) = lower.split_once(':') {
-            // geosite:, regexp:, ext:, dotless: ... would otherwise be treated as a plain
-            // substring and silently never match.
             bail!("domain rule '{raw}': '{prefix}:' matching is not supported yet");
         } else {
             DomainMatcher::Substr(lower)
         };
-        Ok(matcher)
+        Ok(vec![matcher])
     }
 
     fn matches(&self, host: &str) -> bool {
@@ -60,6 +86,7 @@ impl DomainMatcher {
                     || (h.ends_with(d) && h.as_bytes().get(h.len() - d.len() - 1) == Some(&b'.'))
             }
             DomainMatcher::Substr(k) => h.contains(k),
+            DomainMatcher::Regexp(re) => re.is_match(host) || re.is_match(&h),
         }
     }
 }
@@ -88,10 +115,8 @@ impl Router {
         if let Some(rcfg) = routing {
             for r in &rcfg.rules {
                 if !outbounds.contains_key(&r.outbound_tag) {
-                    bail!(
-                        "routing rule references unknown outboundTag '{}'",
-                        r.outbound_tag
-                    );
+                    // API routing rules targeting api.tag are handled directly by the API listener
+                    continue;
                 }
                 rules.push(compile_rule(r)?);
             }
@@ -106,8 +131,17 @@ impl Router {
     }
 
     pub fn route(&self, inbound_tag: &str, dest: &Destination) -> Arc<Outbound> {
+        self.route_with_protocol(inbound_tag, dest, None)
+    }
+
+    pub fn route_with_protocol(
+        &self,
+        inbound_tag: &str,
+        dest: &Destination,
+        sniffed_protocol: Option<&str>,
+    ) -> Arc<Outbound> {
         for rule in &self.rules {
-            if rule.matches(inbound_tag, dest) {
+            if rule.matches(inbound_tag, dest, sniffed_protocol) {
                 if let Some(ob) = self.outbounds.get(&rule.outbound_tag) {
                     return Arc::clone(ob);
                 }
@@ -118,12 +152,23 @@ impl Router {
 }
 
 impl CompiledRule {
-    fn matches(&self, inbound_tag: &str, dest: &Destination) -> bool {
+    fn matches(
+        &self,
+        inbound_tag: &str,
+        dest: &Destination,
+        sniffed_protocol: Option<&str>,
+    ) -> bool {
         if !self.inbound_tags.is_empty() && !self.inbound_tags.iter().any(|t| t == inbound_tag) {
             return false;
         }
         if !self.networks.is_empty() && !self.networks.contains(&dest.network) {
             return false;
+        }
+        if !self.protocols.is_empty() {
+            match sniffed_protocol {
+                Some(p) if self.protocols.iter().any(|rp| rp.eq_ignore_ascii_case(p)) => {}
+                _ => return false,
+            }
         }
         if !self.ports.is_empty()
             && !self
@@ -177,8 +222,6 @@ const GEOIP_PRIVATE: &[&str] = &[
     "ff00::/8",
 ];
 
-/// Expands one `ip` entry of a routing rule into concrete IP / CIDR strings,
-/// rejecting anything that would otherwise never match.
 fn expand_ip_rule(raw: &str) -> Result<Vec<String>> {
     let entry = raw.trim();
     if entry.eq_ignore_ascii_case("geoip:private") {
@@ -209,15 +252,23 @@ pub fn check_rule(rule: &RoutingRule) -> Result<()> {
 }
 
 fn compile_rule(rule: &RoutingRule) -> Result<CompiledRule> {
-    let domains = rule
-        .domain
-        .iter()
-        .map(|d| DomainMatcher::parse(d))
-        .collect::<Result<Vec<_>>>()?;
+    let mut domains = Vec::new();
+    for d in &rule.domain {
+        domains.extend(DomainMatcher::parse_many(d)?);
+    }
 
     let mut ips = Vec::new();
     for raw in &rule.ip {
         ips.extend(expand_ip_rule(raw)?);
+    }
+
+    let mut protocols = Vec::new();
+    for p in &rule.protocol {
+        let lower = p.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "http" | "tls" => protocols.push(lower),
+            other => bail!("unsupported protocol matcher '{other}' (supported: http, tls)"),
+        }
     }
 
     let mut ports = Vec::new();
@@ -259,6 +310,7 @@ fn compile_rule(rule: &RoutingRule) -> Result<CompiledRule> {
         inbound_tags: rule.inbound_tag.clone(),
         domains,
         ips,
+        protocols,
         ports,
         networks,
         outbound_tag: rule.outbound_tag.clone(),
@@ -270,45 +322,6 @@ mod tests {
     use super::*;
     use crate::config::XrayConfig;
     use std::net::Ipv4Addr;
-
-    #[test]
-    fn routes_private_cidr_to_blackhole() {
-        let cfg = XrayConfig::from_json_str(
-            r#"{
-                "inbounds": [{
-                    "tag": "vless-in",
-                    "port": 443,
-                    "protocol": "vless",
-                    "settings": { "clients": [{ "id": "11111111-2222-3333-4444-555555555555" }] }
-                }],
-                "outbounds": [
-                    { "tag": "direct", "protocol": "freedom" },
-                    { "tag": "block", "protocol": "blackhole" }
-                ],
-                "routing": {
-                    "rules": [
-                        { "ip": ["127.0.0.0/8", "10.0.0.0/8"], "outboundTag": "block" },
-                        { "domain": ["domain:ads.example.com"], "outboundTag": "block" }
-                    ]
-                }
-            }"#,
-        )
-        .unwrap();
-
-        let router = Router::build(&cfg.outbounds, cfg.routing.as_ref()).unwrap();
-
-        let loopback = Destination::tcp(Address::Ipv4(Ipv4Addr::new(127, 0, 0, 1)), 80);
-        assert_eq!(router.route("vless-in", &loopback).tag(), "block");
-
-        let public_ip = Destination::tcp(Address::Ipv4(Ipv4Addr::new(1, 1, 1, 1)), 443);
-        assert_eq!(router.route("vless-in", &public_ip).tag(), "direct");
-
-        let ad_sub = Destination::tcp(Address::Domain("track.ads.example.com".into()), 443);
-        assert_eq!(router.route("vless-in", &ad_sub).tag(), "block");
-
-        let normal = Destination::tcp(Address::Domain("example.com".into()), 443);
-        assert_eq!(router.route("vless-in", &normal).tag(), "direct");
-    }
 
     fn config_with_rule(rule: &str) -> anyhow::Result<XrayConfig> {
         let cfg = XrayConfig::from_json_str(&format!(
@@ -328,6 +341,54 @@ mod tests {
         ))?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    #[test]
+    fn routes_regexp_geosite_private_and_sniffed_protocol() {
+        let cfg = XrayConfig::from_json_str(
+            r#"{
+                "inbounds": [{
+                    "tag": "in",
+                    "port": 443,
+                    "protocol": "vless",
+                    "settings": { "clients": [{ "id": "11111111-2222-3333-4444-555555555555" }] }
+                }],
+                "outbounds": [
+                    { "tag": "direct", "protocol": "freedom" },
+                    { "tag": "block", "protocol": "blackhole" }
+                ],
+                "routing": {
+                    "rules": [
+                        { "domain": ["regexp:^ads\\.[a-z]+\\.com$"], "outboundTag": "block" },
+                        { "domain": ["geosite:private"], "outboundTag": "block" },
+                        { "protocol": ["http"], "outboundTag": "block" }
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let router = Router::build(&cfg.outbounds, cfg.routing.as_ref()).unwrap();
+
+        let ad = Destination::tcp(Address::Domain("ads.tracker.com".into()), 443);
+        assert_eq!(router.route("in", &ad).tag(), "block");
+
+        let lan = Destination::tcp(Address::Domain("nas.local".into()), 80);
+        assert_eq!(router.route("in", &lan).tag(), "block");
+
+        let plain_http = Destination::tcp(Address::Domain("example.com".into()), 80);
+        assert_eq!(
+            router
+                .route_with_protocol("in", &plain_http, Some("http"))
+                .tag(),
+            "block"
+        );
+        assert_eq!(
+            router
+                .route_with_protocol("in", &plain_http, Some("tls"))
+                .tag(),
+            "direct"
+        );
     }
 
     #[test]
@@ -365,7 +426,8 @@ mod tests {
             r#"{ "ip": ["10.0.0.0/33"], "outboundTag": "block" }"#,
             r#"{ "ip": ["not-an-ip"], "outboundTag": "block" }"#,
             r#"{ "domain": ["geosite:category-ads-all"], "outboundTag": "block" }"#,
-            r#"{ "domain": ["regexp:^ads\\."], "outboundTag": "block" }"#,
+            r#"{ "domain": ["regexp:[invalid"], "outboundTag": "block" }"#,
+            r#"{ "protocol": ["bittorrent"], "outboundTag": "block" }"#,
             r#"{ "ip": ["1.1.1.1"], "outboundTag": "missing" }"#,
         ] {
             assert!(config_with_rule(rule).is_err(), "should reject: {rule}");

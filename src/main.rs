@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -46,8 +48,29 @@ enum Commands {
         #[arg(short = 'i', long = "input")]
         input: Option<String>,
     },
+    /// Query a running oxray node's management API
+    Api {
+        #[command(subcommand)]
+        action: ApiAction,
+    },
     /// Print version information
     Version,
+}
+
+#[derive(Subcommand, Debug)]
+enum ApiAction {
+    /// Query traffic statistics from a running oxray node
+    Statsquery {
+        /// API server address (host:port)
+        #[arg(short = 's', long = "server", default_value = "127.0.0.1:10085")]
+        server: String,
+        /// Substring filter pattern
+        #[arg(short = 'p', long = "pattern", default_value = "")]
+        pattern: String,
+        /// Reset matched counters after reading
+        #[arg(long = "reset", default_value_t = false)]
+        reset: bool,
+    },
 }
 
 #[tokio::main]
@@ -68,6 +91,30 @@ async fn main() -> Result<()> {
             println!("Public key: {pub_b64}");
             return Ok(());
         }
+        Some(Commands::Api { action }) => match action {
+            ApiAction::Statsquery {
+                server,
+                pattern,
+                reset,
+            } => {
+                let mut stream = TcpStream::connect(&server)
+                    .await
+                    .with_context(|| format!("failed to connect to API server '{server}'"))?;
+                let req = format!(
+                    "GET /api/v1/stats?pattern={pattern}&reset={reset} HTTP/1.1\r\nHost: {server}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).await?;
+                let mut raw = Vec::new();
+                stream.read_to_end(&mut raw).await?;
+                let text = String::from_utf8_lossy(&raw);
+                if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                    println!("{body}");
+                } else {
+                    println!("{text}");
+                }
+                return Ok(());
+            }
+        },
         Some(Commands::Version) => {
             println!(
                 "oxray {} (Rust Xray-core compatible server)",

@@ -1,0 +1,707 @@
+use std::collections::HashMap;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
+
+use anyhow::{anyhow, bail, Context, Result};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use rand::RngCore;
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::config::{ShadowsocksInboundSettings, SniffingConfig};
+use crate::net::addr::{Address, Destination};
+use crate::net::idle::{ActivityTimer, CONN_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT};
+use crate::net::sniff::sniff_bytes;
+use crate::router::Router;
+use crate::stats::{CountingStream, StatsRegistry, TrafficCounter};
+use crate::transport::ConnectionMeta;
+
+const SS2022_SUBKEY_CONTEXT: &str = "shadowsocks 2022 session subkey";
+const SS2022_IDENTITY_CONTEXT: &str = "shadowsocks 2022 identity subkey";
+const SS2022_EIH_LEN: usize = 16;
+const SS2022_TYPE_CLIENT: u8 = 0x00;
+const SS2022_TYPE_SERVER: u8 = 0x01;
+const SS2022_TAG_LEN: usize = 16;
+/// Largest chunk we send. SIP022 allows up to 0xFFFF per chunk and we accept that on read.
+const SS2022_MAX_CHUNK_LEN: usize = 0x3fff;
+const SS2022_MAX_READ_CHUNK_LEN: usize = 0xffff;
+const SS2022_MAX_TIME_DIFF_SECS: u64 = 30;
+/// Salts are remembered for twice the allowed clock skew (SIP022), so a replay inside the
+/// timestamp window is always caught.
+const SS2022_SALT_TTL: Duration = Duration::from_secs(2 * SS2022_MAX_TIME_DIFF_SECS);
+
+const ATYP_IPV4: u8 = 0x01;
+const ATYP_DOMAIN: u8 = 0x03;
+const ATYP_IPV6: u8 = 0x04;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ss2022Cipher {
+    Aes128Gcm,
+    Aes256Gcm,
+}
+
+impl Ss2022Cipher {
+    pub fn parse(method: &str) -> Result<Self> {
+        match method.trim().to_ascii_lowercase().as_str() {
+            "2022-blake3-aes-128-gcm" => Ok(Self::Aes128Gcm),
+            "2022-blake3-aes-256-gcm" => Ok(Self::Aes256Gcm),
+            other => bail!(
+                "unsupported Shadowsocks method '{other}' (supported: 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm)"
+            ),
+        }
+    }
+
+    pub fn key_len(&self) -> usize {
+        match self {
+            Self::Aes128Gcm => 16,
+            Self::Aes256Gcm => 32,
+        }
+    }
+
+    fn aead_alg(&self) -> &'static ring::aead::Algorithm {
+        match self {
+            Self::Aes128Gcm => &AES_128_GCM,
+            Self::Aes256Gcm => &AES_256_GCM,
+        }
+    }
+}
+
+pub fn validate_settings(settings: &ShadowsocksInboundSettings) -> Result<()> {
+    let cipher = Ss2022Cipher::parse(&settings.method)?;
+    let psk = STANDARD
+        .decode(settings.password.trim())
+        .context("Shadowsocks 2022 password must be standard base64")?;
+    if psk.len() != cipher.key_len() {
+        bail!(
+            "method '{}' requires a {}-byte base64 PSK, got {} bytes",
+            settings.method,
+            cipher.key_len(),
+            psk.len()
+        );
+    }
+    for c in &settings.clients {
+        decode_psk(cipher, &c.password).with_context(|| {
+            format!(
+                "client {}: invalid password",
+                c.email.as_deref().unwrap_or("?")
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn decode_psk(cipher: Ss2022Cipher, b64: &str) -> Result<Vec<u8>> {
+    let psk = STANDARD
+        .decode(b64.trim())
+        .context("Shadowsocks 2022 key must be standard base64")?;
+    if psk.len() != cipher.key_len() {
+        bail!(
+            "expected a {}-byte key, got {} bytes",
+            cipher.key_len(),
+            psk.len()
+        );
+    }
+    Ok(psk)
+}
+
+/// First 16 bytes of BLAKE3(uPSK): what a client puts in its identity header.
+fn psk_hash(psk: &[u8]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&blake3::hash(psk).as_bytes()[..16]);
+    out
+}
+
+/// SIP023: AES block-encrypt/decrypt one 16-byte identity header with a key derived from
+/// the server iPSK and the request salt.
+fn eih_cipher_block(
+    cipher: Ss2022Cipher,
+    ipsk: &[u8],
+    salt: &[u8],
+    block: &mut [u8; 16],
+    encrypt: bool,
+) {
+    let mut material = Vec::with_capacity(ipsk.len() + salt.len());
+    material.extend_from_slice(ipsk);
+    material.extend_from_slice(salt);
+    let key = blake3::derive_key(SS2022_IDENTITY_CONTEXT, &material);
+    let b = GenericArray::from_mut_slice(block);
+    match cipher {
+        Ss2022Cipher::Aes128Gcm => {
+            let c = aes::Aes128::new(GenericArray::from_slice(&key[..16]));
+            if encrypt {
+                c.encrypt_block(b)
+            } else {
+                c.decrypt_block(b)
+            }
+        }
+        Ss2022Cipher::Aes256Gcm => {
+            let c = aes::Aes256::new(GenericArray::from_slice(&key[..32]));
+            if encrypt {
+                c.encrypt_block(b)
+            } else {
+                c.decrypt_block(b)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SsUser {
+    psk: Vec<u8>,
+    email: String,
+}
+
+/// Derives a Shadowsocks 2022 session subkey using BLAKE3 key derivation.
+pub fn derive_ss2022_subkey(cipher: Ss2022Cipher, psk: &[u8], salt: &[u8]) -> LessSafeKey {
+    let mut material = Vec::with_capacity(psk.len() + salt.len());
+    material.extend_from_slice(psk);
+    material.extend_from_slice(salt);
+    let derived = blake3::derive_key(SS2022_SUBKEY_CONTEXT, &material);
+    let unbound = UnboundKey::new(cipher.aead_alg(), &derived[..cipher.key_len()])
+        .expect("valid derived key length");
+    LessSafeKey::new(unbound)
+}
+
+fn make_le_nonce(counter: u64) -> Nonce {
+    let mut n = [0u8; 12];
+    n[..8].copy_from_slice(&counter.to_le_bytes());
+    Nonce::assume_unique_for_key(n)
+}
+
+pub struct ShadowsocksHandler {
+    pub tag: String,
+    cipher: Ss2022Cipher,
+    /// Single-user PSK, or the iPSK that protects identity headers in multi-user mode.
+    psk: Vec<u8>,
+    email: String,
+    multi_user: bool,
+    users: RwLock<HashMap<[u8; 16], SsUser>>,
+    sniffing: SniffingConfig,
+    seen_salts: Mutex<HashMap<Vec<u8>, Instant>>,
+}
+
+impl ShadowsocksHandler {
+    pub fn from_settings(
+        tag: String,
+        settings: ShadowsocksInboundSettings,
+        sniffing: SniffingConfig,
+    ) -> Result<Self> {
+        validate_settings(&settings)?;
+        let cipher = Ss2022Cipher::parse(&settings.method)?;
+        let psk = decode_psk(cipher, &settings.password)?;
+        let email = settings.email.unwrap_or_else(|| format!("ss2022-{tag}"));
+        let mut users = HashMap::new();
+        for c in &settings.clients {
+            let upsk = decode_psk(cipher, &c.password)?;
+            let email = c
+                .email
+                .clone()
+                .unwrap_or_else(|| hex::encode(psk_hash(&upsk)));
+            users.insert(psk_hash(&upsk), SsUser { psk: upsk, email });
+        }
+        Ok(Self {
+            tag,
+            cipher,
+            psk,
+            email,
+            multi_user: !settings.clients.is_empty(),
+            users: RwLock::new(users),
+            sniffing,
+            seen_salts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Adds a user at runtime (management API). Only valid in multi-user mode.
+    pub fn add_user(&self, password_b64: &str, email: String) -> Result<()> {
+        if !self.multi_user {
+            bail!(
+                "inbound '{}' is single-user; configure `clients` to add users",
+                self.tag
+            );
+        }
+        let upsk = decode_psk(self.cipher, password_b64)?;
+        let mut users = self
+            .users
+            .write()
+            .map_err(|_| anyhow!("user table poisoned"))?;
+        if users.values().any(|u| u.email == email) {
+            bail!("user '{email}' already exists");
+        }
+        users.insert(psk_hash(&upsk), SsUser { psk: upsk, email });
+        Ok(())
+    }
+
+    pub fn remove_user_by_email(&self, email: &str) -> bool {
+        let Ok(mut users) = self.users.write() else {
+            return false;
+        };
+        let before = users.len();
+        users.retain(|_, u| u.email != email);
+        users.len() != before
+    }
+
+    pub fn list_user_emails(&self) -> Vec<String> {
+        if !self.multi_user {
+            return vec![self.email.clone()];
+        }
+        self.users
+            .read()
+            .map(|u| u.values().map(|u| u.email.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Remembers an authenticated request salt; rejects it if seen within the TTL.
+    fn record_salt(&self, salt: &[u8]) -> Result<()> {
+        let mut seen = self
+            .seen_salts
+            .lock()
+            .map_err(|_| anyhow!("salt cache lock poisoned"))?;
+        let now = Instant::now();
+        if seen.len() >= 4096 {
+            seen.retain(|_, t| now.duration_since(*t) < SS2022_SALT_TTL);
+        }
+        if let Some(t) = seen.get(salt) {
+            if now.duration_since(*t) < SS2022_SALT_TTL {
+                bail!("replayed Shadowsocks 2022 salt rejected");
+            }
+        }
+        seen.insert(salt.to_vec(), now);
+        Ok(())
+    }
+
+    pub async fn handle_connection<S>(
+        &self,
+        mut stream: S,
+        meta: ConnectionMeta,
+        router: Arc<Router>,
+        stats: Option<Arc<StatsRegistry>>,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let key_len = self.cipher.key_len();
+
+        // 1. Read client salt + fixed request header + variable request header within HANDSHAKE_TIMEOUT
+        let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let mut client_salt = vec![0u8; key_len];
+            stream.read_exact(&mut client_salt).await?;
+
+            let (user_psk, user_email) = if self.multi_user {
+                let mut eih = [0u8; SS2022_EIH_LEN];
+                stream.read_exact(&mut eih).await?;
+                eih_cipher_block(self.cipher, &self.psk, &client_salt, &mut eih, false);
+                let users = self
+                    .users
+                    .read()
+                    .map_err(|_| anyhow!("user table poisoned"))?;
+                let user = users
+                    .get(&eih)
+                    .ok_or_else(|| anyhow!("Shadowsocks 2022 identity header matches no user"))?;
+                (user.psk.clone(), user.email.clone())
+            } else {
+                (self.psk.clone(), self.email.clone())
+            };
+
+            let read_key = derive_ss2022_subkey(self.cipher, &user_psk, &client_salt);
+            let mut read_nonce = 0u64;
+
+            // Fixed header: [type(1) | timestamp(8) | var_len(2)] + tag(16)
+            let mut fixed_ct = [0u8; 11 + SS2022_TAG_LEN];
+            stream.read_exact(&mut fixed_ct).await?;
+            let fixed_pt = read_key
+                .open_in_place(make_le_nonce(read_nonce), Aad::empty(), &mut fixed_ct)
+                .map_err(|_| anyhow!("Shadowsocks 2022 fixed header authentication failed"))?;
+            read_nonce += 1;
+            // Only an authenticated salt goes into the replay cache, so junk cannot evict it.
+            self.record_salt(&client_salt)?;
+
+            if fixed_pt[0] != SS2022_TYPE_CLIENT {
+                bail!(
+                    "unexpected Shadowsocks 2022 header type: 0x{:02x}",
+                    fixed_pt[0]
+                );
+            }
+            let ts = u64::from_be_bytes(fixed_pt[1..9].try_into().unwrap());
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if now.abs_diff(ts) > SS2022_MAX_TIME_DIFF_SECS {
+                bail!("Shadowsocks 2022 timestamp skew exceeds {SS2022_MAX_TIME_DIFF_SECS}s");
+            }
+            let var_len = u16::from_be_bytes([fixed_pt[9], fixed_pt[10]]) as usize;
+            if var_len < 7 {
+                bail!("Shadowsocks 2022 variable header too short: {var_len}");
+            }
+
+            // Variable header: [SOCKS5 addr + port | padding_len(2) | padding | initial_payload] + tag(16)
+            let mut var_ct = vec![0u8; var_len + SS2022_TAG_LEN];
+            stream.read_exact(&mut var_ct).await?;
+            let var_pt = read_key
+                .open_in_place(make_le_nonce(read_nonce), Aad::empty(), &mut var_ct)
+                .map_err(|_| anyhow!("Shadowsocks 2022 variable header authentication failed"))?;
+            read_nonce += 1;
+
+            let (addr, port, after_addr) = parse_socks5_slice(var_pt)?;
+            if after_addr + 2 > var_pt.len() {
+                bail!("Shadowsocks 2022 missing padding length");
+            }
+            let pad_len = u16::from_be_bytes([var_pt[after_addr], var_pt[after_addr + 1]]) as usize;
+            let payload_start = after_addr + 2 + pad_len;
+            if payload_start > var_pt.len() {
+                bail!("Shadowsocks 2022 padding length exceeds variable header");
+            }
+            let initial_payload = var_pt[payload_start..].to_vec();
+
+            Ok::<_, anyhow::Error>((
+                client_salt,
+                read_key,
+                read_nonce,
+                Destination::tcp(addr, port),
+                initial_payload,
+                user_psk,
+                user_email,
+            ))
+        })
+        .await;
+
+        let Ok(handshake) = handshake else {
+            bail!(
+                "Shadowsocks 2022 request header not received within {}s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            );
+        };
+        let (
+            client_salt,
+            read_key,
+            mut read_nonce,
+            orig_dest,
+            initial_payload,
+            user_psk,
+            user_email,
+        ) = handshake?;
+
+        // Optional sniffing on initial payload
+        let sniffed = if self.sniffing.enabled && !initial_payload.is_empty() {
+            sniff_bytes(&initial_payload, &self.sniffing.dest_override)
+        } else {
+            None
+        };
+        let mut route_dest = orig_dest.clone();
+        let mut dial_dest = orig_dest;
+        let sniffed_proto = sniffed.as_ref().map(|s| s.protocol.as_str());
+        if let Some(ref s) = sniffed {
+            route_dest.address = Address::Domain(s.domain.clone());
+            if !self.sniffing.route_only {
+                dial_dest.address = Address::Domain(s.domain.clone());
+            }
+        }
+
+        let outbound = router.route_with_protocol(&self.tag, &route_dest, sniffed_proto);
+        tracing::info!(
+            inbound = %self.tag,
+            user = %user_email,
+            peer = %meta.peer_addr,
+            dest = %dial_dest,
+            outbound = %outbound.tag(),
+            "accepted Shadowsocks 2022 TCP"
+        );
+
+        let counter = TrafficCounter::for_connection(
+            stats.as_ref(),
+            &self.tag,
+            Some(&user_email),
+            outbound.tag(),
+        );
+        let remote = CountingStream::new(outbound.dial_tcp(&dial_dest).await?, counter);
+        let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+        let (mut client_read, mut client_write) = tokio::io::split(stream);
+
+        let mut up_total = 0u64;
+        if !initial_payload.is_empty() {
+            remote_write.write_all(&initial_payload).await?;
+            remote_write.flush().await?;
+            up_total += initial_payload.len() as u64;
+        }
+
+        let activity = ActivityTimer::new();
+
+        let uplink = async {
+            let mut len_ct = [0u8; 2 + SS2022_TAG_LEN];
+            let mut chunk_ct = vec![0u8; SS2022_MAX_READ_CHUNK_LEN + SS2022_TAG_LEN];
+            let mut transferred = up_total;
+            loop {
+                match client_read.read_exact(&mut len_ct).await {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        let _ = remote_write.shutdown().await;
+                        return Ok(transferred);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                let len_pt = read_key
+                    .open_in_place(make_le_nonce(read_nonce), Aad::empty(), &mut len_ct)
+                    .map_err(|_| anyhow!("Shadowsocks 2022 chunk length auth failed"))?;
+                read_nonce += 1;
+                let chunk_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+                if chunk_len > SS2022_MAX_READ_CHUNK_LEN {
+                    bail!("Shadowsocks 2022 chunk length {chunk_len} exceeds max");
+                }
+                let ct_slice = &mut chunk_ct[..chunk_len + SS2022_TAG_LEN];
+                client_read.read_exact(ct_slice).await?;
+                let pt = read_key
+                    .open_in_place(make_le_nonce(read_nonce), Aad::empty(), ct_slice)
+                    .map_err(|_| anyhow!("Shadowsocks 2022 chunk payload auth failed"))?;
+                read_nonce += 1;
+                activity.touch();
+                remote_write.write_all(pt).await?;
+                remote_write.flush().await?;
+                transferred += pt.len() as u64;
+            }
+        };
+
+        let cipher = self.cipher;
+        let psk = user_psk;
+        let downlink = async {
+            let mut server_salt = vec![0u8; key_len];
+            rand::rngs::OsRng.fill_bytes(&mut server_salt);
+            let write_key = derive_ss2022_subkey(cipher, &psk, &server_salt);
+            let mut write_nonce = 0u64;
+            let mut resp_header_sent = false;
+            let mut plain_buf = vec![0u8; SS2022_MAX_CHUNK_LEN];
+            let mut transferred = 0u64;
+
+            loop {
+                let n = remote_read.read(&mut plain_buf).await?;
+                if n == 0 {
+                    let _ = client_write.shutdown().await;
+                    return Ok::<u64, anyhow::Error>(transferred);
+                }
+                activity.touch();
+                let chunk = &plain_buf[..n];
+
+                if !resp_header_sent {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let mut hdr = Vec::with_capacity(1 + 8 + key_len + 2 + SS2022_TAG_LEN);
+                    hdr.push(SS2022_TYPE_SERVER);
+                    hdr.extend_from_slice(&now.to_be_bytes());
+                    hdr.extend_from_slice(&client_salt);
+                    hdr.extend_from_slice(&(n as u16).to_be_bytes());
+                    write_key
+                        .seal_in_place_append_tag(
+                            make_le_nonce(write_nonce),
+                            Aad::empty(),
+                            &mut hdr,
+                        )
+                        .map_err(|_| anyhow!("SS2022 response header seal failed"))?;
+                    write_nonce += 1;
+
+                    let mut payload = Vec::with_capacity(n + SS2022_TAG_LEN);
+                    payload.extend_from_slice(chunk);
+                    write_key
+                        .seal_in_place_append_tag(
+                            make_le_nonce(write_nonce),
+                            Aad::empty(),
+                            &mut payload,
+                        )
+                        .map_err(|_| anyhow!("SS2022 initial payload seal failed"))?;
+                    write_nonce += 1;
+
+                    client_write.write_all(&server_salt).await?;
+                    client_write.write_all(&hdr).await?;
+                    client_write.write_all(&payload).await?;
+                    client_write.flush().await?;
+                    resp_header_sent = true;
+                } else {
+                    let mut len_buf = Vec::with_capacity(2 + SS2022_TAG_LEN);
+                    len_buf.extend_from_slice(&(n as u16).to_be_bytes());
+                    write_key
+                        .seal_in_place_append_tag(
+                            make_le_nonce(write_nonce),
+                            Aad::empty(),
+                            &mut len_buf,
+                        )
+                        .map_err(|_| anyhow!("SS2022 chunk len seal failed"))?;
+                    write_nonce += 1;
+
+                    let mut payload = Vec::with_capacity(n + SS2022_TAG_LEN);
+                    payload.extend_from_slice(chunk);
+                    write_key
+                        .seal_in_place_append_tag(
+                            make_le_nonce(write_nonce),
+                            Aad::empty(),
+                            &mut payload,
+                        )
+                        .map_err(|_| anyhow!("SS2022 chunk payload seal failed"))?;
+                    write_nonce += 1;
+
+                    client_write.write_all(&len_buf).await?;
+                    client_write.write_all(&payload).await?;
+                    client_write.flush().await?;
+                }
+                transferred += n as u64;
+            }
+        };
+
+        let (_up, _down) = tokio::select! {
+            res = async { tokio::try_join!(uplink, downlink) } => res?,
+            _ = activity.wait_idle(CONN_IDLE_TIMEOUT) => {
+                bail!("Shadowsocks 2022 TCP session idle timeout");
+            }
+        };
+
+        Ok(())
+    }
+}
+
+fn parse_socks5_slice(buf: &[u8]) -> Result<(Address, u16, usize)> {
+    if buf.is_empty() {
+        bail!("empty SOCKS5 address");
+    }
+    let (addr, pos) = match buf[0] {
+        ATYP_IPV4 => {
+            if buf.len() < 1 + 4 + 2 {
+                bail!("truncated IPv4 SOCKS5 address");
+            }
+            let ip: [u8; 4] = buf[1..5].try_into().unwrap();
+            (Address::Ipv4(Ipv4Addr::from(ip)), 5)
+        }
+        ATYP_DOMAIN => {
+            if buf.len() < 2 {
+                bail!("truncated domain length");
+            }
+            let len = buf[1] as usize;
+            if buf.len() < 2 + len + 2 {
+                bail!("truncated domain SOCKS5 address");
+            }
+            let dom = std::str::from_utf8(&buf[2..2 + len])
+                .context("invalid UTF-8 in domain")?
+                .to_string();
+            (Address::Domain(dom), 2 + len)
+        }
+        ATYP_IPV6 => {
+            if buf.len() < 1 + 16 + 2 {
+                bail!("truncated IPv6 SOCKS5 address");
+            }
+            let ip: [u8; 16] = buf[1..17].try_into().unwrap();
+            let v6 = Ipv6Addr::from(ip);
+            let addr = match v6.to_ipv4_mapped() {
+                Some(v4) => Address::Ipv4(v4),
+                None => Address::Ipv6(v6),
+            };
+            (addr, 17)
+        }
+        other => bail!("unsupported SOCKS5 atyp 0x{other:02x}"),
+    };
+    let port = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+    Ok((addr, port, pos + 2))
+}
+
+/// Encodes a Shadowsocks 2022 client request stream prefix (salt + fixed header + variable header
+/// with initial payload) and returns `(wire_bytes, client_salt, write_key, next_nonce)`.
+pub fn encode_ss2022_client_handshake(
+    cipher: Ss2022Cipher,
+    psk: &[u8],
+    dest: &Destination,
+    initial_payload: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, LessSafeKey, u64)> {
+    encode_handshake(cipher, None, psk, dest, initial_payload)
+}
+
+/// Multi-user variant (SIP023): `ipsk` is the server key, `upsk` the user's key.
+pub fn encode_ss2022_client_handshake_eih(
+    cipher: Ss2022Cipher,
+    ipsk: &[u8],
+    upsk: &[u8],
+    dest: &Destination,
+    initial_payload: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, LessSafeKey, u64)> {
+    encode_handshake(cipher, Some(ipsk), upsk, dest, initial_payload)
+}
+
+fn encode_handshake(
+    cipher: Ss2022Cipher,
+    ipsk: Option<&[u8]>,
+    psk: &[u8],
+    dest: &Destination,
+    initial_payload: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, LessSafeKey, u64)> {
+    let key_len = cipher.key_len();
+    let mut salt = vec![0u8; key_len];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let key = derive_ss2022_subkey(cipher, psk, &salt);
+    let eih = ipsk.map(|ipsk| {
+        let mut block = psk_hash(psk);
+        eih_cipher_block(cipher, ipsk, &salt, &mut block, true);
+        block
+    });
+
+    let mut var_plain = crate::protocol::trojan::encode_socks5_addr(dest);
+    let pad_len: u16 = 16;
+    var_plain.extend_from_slice(&pad_len.to_be_bytes());
+    var_plain.resize(var_plain.len() + pad_len as usize, 0x55);
+    var_plain.extend_from_slice(initial_payload);
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut fixed = Vec::with_capacity(11 + SS2022_TAG_LEN);
+    fixed.push(SS2022_TYPE_CLIENT);
+    fixed.extend_from_slice(&now.to_be_bytes());
+    fixed.extend_from_slice(&(var_plain.len() as u16).to_be_bytes());
+    key.seal_in_place_append_tag(make_le_nonce(0), Aad::empty(), &mut fixed)
+        .map_err(|_| anyhow!("seal fixed failed"))?;
+
+    key.seal_in_place_append_tag(make_le_nonce(1), Aad::empty(), &mut var_plain)
+        .map_err(|_| anyhow!("seal var failed"))?;
+
+    let mut wire = Vec::with_capacity(salt.len() + 16 + fixed.len() + var_plain.len());
+    wire.extend_from_slice(&salt);
+    if let Some(eih) = eih {
+        wire.extend_from_slice(&eih);
+    }
+    wire.extend_from_slice(&fixed);
+    wire.extend_from_slice(&var_plain);
+    Ok((wire, salt, key, 2))
+}
+
+/// Reads and decrypts the Shadowsocks 2022 server response header + initial payload (used in tests).
+pub async fn read_ss2022_server_response<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    cipher: Ss2022Cipher,
+    psk: &[u8],
+    expected_client_salt: &[u8],
+) -> Result<Vec<u8>> {
+    let key_len = cipher.key_len();
+    let mut server_salt = vec![0u8; key_len];
+    reader.read_exact(&mut server_salt).await?;
+    let key = derive_ss2022_subkey(cipher, psk, &server_salt);
+
+    let mut hdr = vec![0u8; 1 + 8 + key_len + 2 + SS2022_TAG_LEN];
+    reader.read_exact(&mut hdr).await?;
+    let hdr_pt = key
+        .open_in_place(make_le_nonce(0), Aad::empty(), &mut hdr)
+        .map_err(|_| anyhow!("server response header auth failed"))?;
+    if hdr_pt[0] != SS2022_TYPE_SERVER {
+        bail!("unexpected server response type");
+    }
+    if &hdr_pt[9..9 + key_len] != expected_client_salt {
+        bail!("server echoed wrong request salt");
+    }
+    let init_len = u16::from_be_bytes([hdr_pt[9 + key_len], hdr_pt[10 + key_len]]) as usize;
+    let mut payload = vec![0u8; init_len + SS2022_TAG_LEN];
+    reader.read_exact(&mut payload).await?;
+    let pt = key
+        .open_in_place(make_le_nonce(1), Aad::empty(), &mut payload)
+        .map_err(|_| anyhow!("server initial payload auth failed"))?;
+    Ok(pt.to_vec())
+}

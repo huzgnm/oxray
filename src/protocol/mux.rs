@@ -17,20 +17,20 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::net::addr::{Address, Destination, Network};
 use crate::net::idle::{ActivityTimer, CONN_IDLE_TIMEOUT};
-use crate::outbound::Outbound;
+use crate::net::udp::UdpNat;
 use crate::router::Router;
+use crate::stats::{CountingStream, StatsRegistry, TrafficCounter};
 
 const STATUS_NEW: u8 = 0x01;
 const STATUS_KEEP: u8 = 0x02;
@@ -180,17 +180,6 @@ pub fn encode_frame(
     out
 }
 
-fn socket_dest(sa: SocketAddr) -> Destination {
-    let addr = match sa.ip() {
-        IpAddr::V4(v4) => Address::Ipv4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => Address::Ipv4(v4),
-            None => Address::Ipv6(v6),
-        },
-    };
-    Destination::udp(addr, sa.port())
-}
-
 enum Session {
     Tcp {
         uplink: mpsc::Sender<Vec<u8>>,
@@ -220,43 +209,16 @@ impl Session {
 }
 
 struct UdpSession {
-    v4: UdpSocket,
-    v6: Option<UdpSocket>,
+    nat: UdpNat,
     default_dest: Destination,
-    inbound_tag: String,
-    router: Arc<Router>,
-    activity: ActivityTimer,
     closed: AtomicBool,
 }
 
 impl UdpSession {
-    /// Sends one datagram, routing each packet on its own destination so XUDP cannot reach
-    /// what routing blocks for the session target.
     async fn send(&self, dest: Option<Destination>, data: &[u8]) {
-        let dest = dest.unwrap_or_else(|| self.default_dest.clone());
-        let outbound = self.router.route(&self.inbound_tag, &dest);
-        let Outbound::Freedom(freedom) = outbound.as_ref() else {
-            tracing::debug!(dest = %dest, outbound = %outbound.tag(), "mux: UDP packet dropped by routing");
-            return;
-        };
-        let target = match freedom.resolve(&dest).await {
-            Ok(addrs) => addrs[0],
-            Err(e) => {
-                tracing::debug!(dest = %dest, error = %e, "mux: UDP resolve failed");
-                return;
-            }
-        };
-        let socket = match target {
-            SocketAddr::V4(_) => &self.v4,
-            SocketAddr::V6(_) => match &self.v6 {
-                Some(s) => s,
-                None => return,
-            },
-        };
-        self.activity.touch();
-        if let Err(e) = socket.send_to(data, target).await {
-            tracing::debug!(%target, error = %e, "mux: UDP send failed");
-        }
+        self.nat
+            .send(dest.as_ref().unwrap_or(&self.default_dest), data)
+            .await;
     }
 }
 
@@ -269,6 +231,7 @@ pub async fn serve_mux<S>(
     inbound_tag: String,
     user: String,
     router: Arc<Router>,
+    stats: Option<Arc<StatsRegistry>>,
     allow_tcp: bool,
 ) -> Result<()>
 where
@@ -290,16 +253,13 @@ where
     });
 
     let mut sessions: HashMap<u16, Session> = HashMap::new();
-    let result = read_frames(
-        &mut reader,
-        &mut sessions,
-        &frame_tx,
-        &inbound_tag,
-        &user,
-        &router,
-        allow_tcp,
-    )
-    .await;
+    let ctx = MuxContext {
+        inbound_tag,
+        user,
+        router,
+        stats,
+    };
+    let result = read_frames(&mut reader, &mut sessions, &frame_tx, &ctx, allow_tcp).await;
 
     for (_, s) in sessions.drain() {
         s.abort();
@@ -309,13 +269,30 @@ where
     result
 }
 
+/// Per-connection values shared by every session of one mux connection.
+struct MuxContext {
+    inbound_tag: String,
+    user: String,
+    router: Arc<Router>,
+    stats: Option<Arc<StatsRegistry>>,
+}
+
+impl MuxContext {
+    fn counter(&self, outbound_tag: &str) -> TrafficCounter {
+        TrafficCounter::for_connection(
+            self.stats.as_ref(),
+            &self.inbound_tag,
+            Some(&self.user),
+            outbound_tag,
+        )
+    }
+}
+
 async fn read_frames<R: AsyncRead + Unpin>(
     reader: &mut R,
     sessions: &mut HashMap<u16, Session>,
     frame_tx: &FrameTx,
-    inbound_tag: &str,
-    user: &str,
-    router: &Arc<Router>,
+    ctx: &MuxContext,
     allow_tcp: bool,
 ) -> Result<()> {
     let mut meta_buf = [0u8; MAX_META_LEN];
@@ -357,31 +334,16 @@ async fn read_frames<R: AsyncRead + Unpin>(
                     send_end(frame_tx, meta.session_id, true).await;
                     continue;
                 }
-                tracing::info!(inbound = %inbound_tag, user = %user, dest = %target, session = meta.session_id, "mux: new session");
+                tracing::info!(inbound = %ctx.inbound_tag, user = %ctx.user, dest = %target, session = meta.session_id, "mux: new session");
                 let session = match target.network {
                     Network::Tcp if !allow_tcp => {
                         tracing::debug!(dest = %target, "mux: TCP session refused under XTLS Vision");
                         send_end(frame_tx, meta.session_id, true).await;
                         continue;
                     }
-                    Network::Tcp => open_tcp(
-                        meta.session_id,
-                        target,
-                        data,
-                        frame_tx.clone(),
-                        inbound_tag,
-                        router,
-                    ),
+                    Network::Tcp => open_tcp(meta.session_id, target, data, frame_tx.clone(), ctx),
                     Network::Udp => {
-                        match open_udp(
-                            meta.session_id,
-                            target,
-                            frame_tx.clone(),
-                            inbound_tag,
-                            router,
-                        )
-                        .await
-                        {
+                        match open_udp(meta.session_id, target, frame_tx.clone(), ctx).await {
                             Ok((socket, task)) => {
                                 if let Some(d) = data {
                                     socket.send(None, &d).await;
@@ -442,11 +404,11 @@ fn open_tcp(
     target: Destination,
     initial: Option<Vec<u8>>,
     frame_tx: FrameTx,
-    inbound_tag: &str,
-    router: &Arc<Router>,
+    ctx: &MuxContext,
 ) -> Session {
     let (uplink_tx, mut uplink_rx) = mpsc::channel::<Vec<u8>>(32);
-    let outbound = router.route(inbound_tag, &target);
+    let outbound = ctx.router.route(&ctx.inbound_tag, &target);
+    let counter = ctx.counter(outbound.tag());
     let task = tokio::spawn(async move {
         let remote = match outbound.dial_tcp(&target).await {
             Ok(r) => r,
@@ -457,7 +419,8 @@ fn open_tcp(
             }
         };
         let activity = ActivityTimer::new();
-        let (mut remote_read, mut remote_write) = remote.into_split();
+        let (mut remote_read, mut remote_write) =
+            tokio::io::split(CountingStream::new(remote, counter));
         let up = async {
             if let Some(d) = initial {
                 remote_write.write_all(&d).await?;
@@ -504,47 +467,22 @@ async fn open_udp(
     id: u16,
     target: Destination,
     frame_tx: FrameTx,
-    inbound_tag: &str,
-    router: &Arc<Router>,
+    ctx: &MuxContext,
 ) -> io::Result<(Arc<UdpSession>, JoinHandle<()>)> {
-    let v4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-    let v6 = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.ok();
+    // Counted against the session target's outbound, like Xray counts per link.
+    let counter = ctx.counter(ctx.router.route(&ctx.inbound_tag, &target).tag());
+    let nat = UdpNat::bind(&ctx.inbound_tag, Arc::clone(&ctx.router), counter).await?;
     let session = Arc::new(UdpSession {
-        v4,
-        v6,
+        nat,
         default_dest: target,
-        inbound_tag: inbound_tag.to_string(),
-        router: Arc::clone(router),
-        activity: ActivityTimer::new(),
         closed: AtomicBool::new(false),
     });
 
     let s = Arc::clone(&session);
     let task = tokio::spawn(async move {
-        let mut buf4 = vec![0u8; 65535];
-        let mut buf6 = vec![0u8; 65535];
-        loop {
-            let recv6 = async {
-                match &s.v6 {
-                    Some(sock) => sock.recv_from(&mut buf6).await.map(|(n, a)| (n, a, true)),
-                    None => std::future::pending().await,
-                }
-            };
-            let (n, from, is6) = tokio::select! {
-                r = s.v4.recv_from(&mut buf4) => match r {
-                    Ok((n, a)) => (n, a, false),
-                    Err(_) => continue,
-                },
-                r = recv6 => match r {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                },
-                _ = s.activity.wait_idle(UDP_SESSION_IDLE) => break,
-            };
-            s.activity.touch();
-            let payload = if is6 { &buf6[..n] } else { &buf4[..n] };
-            let source = socket_dest(from);
-            let frame = encode_frame(id, STATUS_KEEP, 0, Some(&source), Some(payload));
+        let mut buf = vec![0u8; 65535];
+        while let Some((n, source)) = s.nat.recv(&mut buf, UDP_SESSION_IDLE).await {
+            let frame = encode_frame(id, STATUS_KEEP, 0, Some(&source), Some(&buf[..n]));
             if frame_tx.send(frame).await.is_err() {
                 break;
             }
@@ -558,6 +496,9 @@ async fn open_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::udp::socket_dest;
+    use std::net::SocketAddr;
+    use tokio::net::UdpSocket;
 
     #[test]
     fn xudp_new_frame_with_global_id_parses() {
@@ -645,7 +586,14 @@ mod tests {
         let router = Arc::new(Router::build(&cfg.outbounds, cfg.routing.as_ref()).unwrap());
 
         let (mut client, server) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(serve_mux(server, "in".into(), "u".into(), router, true));
+        tokio::spawn(serve_mux(
+            server,
+            "in".into(),
+            "u".into(),
+            router,
+            None,
+            true,
+        ));
 
         let dest = |a: SocketAddr| socket_dest(a);
 
