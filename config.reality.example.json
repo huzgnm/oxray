@@ -1,0 +1,49 @@
+{
+  // Example Xray-core compatible VLESS + REALITY + XTLS-Vision server node config
+  // Generate keys with: oxray x25519
+  // Generate client UUID with: oxray uuid
+  "log": {
+    "loglevel": "info"
+  },
+  "inbounds": [
+    {
+      "tag": "vless-reality-in",
+      "listen": "0.0.0.0",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "11111111-2222-3333-4444-555555555555",
+            "email": "user@example.com",
+            "flow": "xtls-rprx-vision"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "www.microsoft.com:443",
+          "xver": 0,
+          "serverNames": ["www.microsoft.com"],
+          "privateKey": "REPLACE_WITH_OXRAY_X25519_PRIVATE_KEY",
+          "maxTimeDiff": 60000,
+          "shortIds": ["", "0123456789abcdef"]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole"
+    }
+  ]
+}

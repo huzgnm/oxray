@@ -1,10 +1,13 @@
 pub mod jsonc;
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -12,11 +15,29 @@ use uuid::Uuid;
 #[serde(rename_all = "camelCase")]
 pub struct XrayConfig {
     pub log: Option<LogConfig>,
+    pub stats: Option<serde_json::Value>,
+    pub api: Option<ApiConfig>,
     #[serde(default)]
     pub inbounds: Vec<InboundConfig>,
     #[serde(default)]
     pub outbounds: Vec<OutboundConfig>,
     pub routing: Option<RoutingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiConfig {
+    #[serde(default = "default_api_tag")]
+    pub tag: String,
+    /// Optional direct bind address (`127.0.0.1:10085`). If omitted, oxray looks for a
+    /// `dokodemo-door` inbound matching `api.tag` (or routed to `api.tag`).
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub services: Vec<String>,
+}
+
+fn default_api_tag() -> String {
+    "api".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,6 +58,18 @@ pub struct InboundConfig {
     #[serde(default)]
     pub settings: serde_json::Value,
     pub stream_settings: Option<StreamSettings>,
+    pub sniffing: Option<SniffingConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SniffingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub dest_override: Vec<String>,
+    #[serde(default)]
+    pub route_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -65,7 +98,7 @@ pub struct VlessInboundSettings {
     pub clients: Vec<VlessClientConfig>,
     pub decryption: Option<String>,
     #[serde(default)]
-    pub fallbacks: Vec<VlessFallbackConfig>,
+    pub fallbacks: Vec<FallbackConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,7 +114,36 @@ pub struct VlessClientConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VlessFallbackConfig {
+pub struct TrojanInboundSettings {
+    #[serde(default)]
+    pub clients: Vec<TrojanClientConfig>,
+    #[serde(default)]
+    pub fallbacks: Vec<FallbackConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrojanClientConfig {
+    pub password: String,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub level: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowsocksInboundSettings {
+    pub method: String,
+    pub password: String,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub level: u32,
+    pub network: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FallbackConfig {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -92,6 +154,9 @@ pub struct VlessFallbackConfig {
     #[serde(default)]
     pub xver: u8,
 }
+
+/// Alias preserved for compatibility with earlier module imports.
+pub type VlessFallbackConfig = FallbackConfig;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -121,6 +186,8 @@ pub struct StreamSettings {
     pub network: Option<String>,
     pub security: Option<String>,
     pub tls_settings: Option<TlsSettings>,
+    pub reality_settings: Option<RealitySettings>,
+    pub ws_settings: Option<WsSettings>,
     pub sockopt: Option<SockoptConfig>,
 }
 
@@ -144,6 +211,85 @@ pub struct TlsCertificateConfig {
     pub certificate: Option<Vec<String>>,
     pub key: Option<Vec<String>>,
     pub usage: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RealitySettings {
+    #[serde(default)]
+    pub show: bool,
+    /// Camouflage target address (`host:port` or port number), also accepted as `target` in newer Xray configs.
+    #[serde(alias = "target")]
+    pub dest: Option<FallbackDest>,
+    #[serde(default)]
+    pub xver: u8,
+    #[serde(default)]
+    pub server_names: Vec<String>,
+    pub private_key: String,
+    #[serde(default)]
+    pub min_client_ver: String,
+    #[serde(default)]
+    pub max_client_ver: String,
+    /// Maximum allowed clock skew in milliseconds (0 disables check, matching Xray-core).
+    #[serde(default)]
+    pub max_time_diff: u64,
+    #[serde(default)]
+    pub short_ids: Vec<String>,
+}
+
+impl RealitySettings {
+    pub fn decode_private_key(&self) -> Result<[u8; 32]> {
+        let trimmed = self.private_key.trim();
+        let bytes = URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .or_else(|_| STANDARD.decode(trimmed))
+            .context("invalid base64 in realitySettings.privateKey")?;
+        if bytes.len() != 32 {
+            bail!(
+                "realitySettings.privateKey must decode to 32 bytes, got {}",
+                bytes.len()
+            );
+        }
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        Ok(out)
+    }
+
+    pub fn decode_short_ids(&self) -> Result<Vec<[u8; 8]>> {
+        if self.short_ids.is_empty() {
+            return Ok(vec![[0u8; 8]]);
+        }
+        let mut out = Vec::with_capacity(self.short_ids.len());
+        for s in &self.short_ids {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                out.push([0u8; 8]);
+                continue;
+            }
+            if trimmed.len() > 16 || trimmed.len() % 2 != 0 {
+                bail!(
+                    "invalid reality shortId '{trimmed}': must be even-length hex up to 16 chars"
+                );
+            }
+            let raw = hex::decode(trimmed)
+                .with_context(|| format!("invalid hex in reality shortId '{trimmed}'"))?;
+            let mut buf = [0u8; 8];
+            buf[..raw.len()].copy_from_slice(&raw);
+            out.push(buf);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WsSettings {
+    pub path: Option<String>,
+    pub host: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default)]
+    pub accept_proxy_protocol: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -188,6 +334,8 @@ pub struct RoutingRule {
     pub domain: Vec<String>,
     #[serde(default)]
     pub ip: Vec<String>,
+    #[serde(default)]
+    pub protocol: Vec<String>,
     pub port: Option<PortRuleSpec>,
     pub network: Option<String>,
     pub outbound_tag: String,
@@ -227,6 +375,8 @@ impl XrayConfig {
             bail!("config must define at least one inbound");
         }
 
+        let api_tag = self.api.as_ref().map(|a| a.tag.as_str());
+
         for (idx, inbound) in self.inbounds.iter().enumerate() {
             let tag = inbound
                 .tag
@@ -260,10 +410,39 @@ impl XrayConfig {
                     for c in &settings.clients {
                         Uuid::parse_str(&c.id)
                             .with_context(|| format!("{tag}: invalid client UUID '{}'", c.id))?;
+                        match c.flow.as_str() {
+                            "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => {}
+                            other => bail!(
+                                "{tag}: unsupported VLESS flow '{other}' (supported: '', 'xtls-rprx-vision', 'xtls-rprx-vision-udp443')"
+                            ),
+                        }
                     }
                 }
+                "trojan" => {
+                    let settings: TrojanInboundSettings =
+                        serde_json::from_value(inbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid trojan settings"))?;
+                    if settings.clients.is_empty() {
+                        bail!("{tag}: trojan inbound must have at least one client");
+                    }
+                    for c in &settings.clients {
+                        if c.password.is_empty() {
+                            bail!("{tag}: trojan client password must not be empty");
+                        }
+                    }
+                }
+                "shadowsocks" => {
+                    let settings: ShadowsocksInboundSettings =
+                        serde_json::from_value(inbound.settings.clone())
+                            .with_context(|| format!("{tag}: invalid shadowsocks settings"))?;
+                    crate::protocol::shadowsocks::validate_settings(&settings)
+                        .with_context(|| format!("{tag}: invalid shadowsocks 2022 settings"))?;
+                }
+                "dokodemo-door" if api_tag == Some(tag.as_str()) => {
+                    // API listener inbound in standard Xray-core config format
+                }
                 other => bail!(
-                    "{tag}: unsupported inbound protocol '{other}' (currently supported: vless)"
+                    "{tag}: unsupported inbound protocol '{other}' (currently supported: vless, trojan, shadowsocks)"
                 ),
             }
 
@@ -273,11 +452,12 @@ impl XrayConfig {
                     .as_deref()
                     .unwrap_or("tcp")
                     .to_ascii_lowercase();
-                if net != "tcp" && net != "raw" {
+                if net != "tcp" && net != "raw" && net != "ws" && net != "websocket" {
                     bail!(
-                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw)"
+                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw, ws/websocket)"
                     );
                 }
+
                 let sec = stream
                     .security
                     .as_deref()
@@ -293,13 +473,31 @@ impl XrayConfig {
                             bail!("{tag}: tlsSettings.certificates must not be empty");
                         }
                     }
+                    "reality" => {
+                        let reality = stream.reality_settings.as_ref().with_context(|| {
+                            format!("{tag}: security is 'reality' but realitySettings is missing")
+                        })?;
+                        if reality.dest.is_none() {
+                            bail!("{tag}: realitySettings.dest (or target) is required");
+                        }
+                        reality
+                            .decode_private_key()
+                            .with_context(|| format!("{tag}: invalid reality privateKey"))?;
+                        reality
+                            .decode_short_ids()
+                            .with_context(|| format!("{tag}: invalid reality shortIds"))?;
+                    }
                     other => bail!(
-                        "{tag}: unsupported security '{other}' (currently supported: none, tls)"
+                        "{tag}: unsupported security '{other}' (currently supported: none, tls, reality)"
                     ),
                 }
             }
         }
 
+        let mut outbound_tags = HashSet::with_capacity(self.outbounds.len() + 1);
+        if let Some(tag) = api_tag {
+            outbound_tags.insert(tag.to_string());
+        }
         for (idx, outbound) in self.outbounds.iter().enumerate() {
             let tag = outbound
                 .tag
@@ -307,17 +505,16 @@ impl XrayConfig {
                 .unwrap_or_else(|| format!("outbound[{idx}]"));
             let proto = outbound.protocol.to_ascii_lowercase();
             if proto != "freedom" && proto != "blackhole" {
-                bail!("{tag}: unsupported outbound protocol '{proto}' (currently supported: freedom, blackhole)");
+                bail!(
+                    "{tag}: unsupported outbound protocol '{proto}' (currently supported: freedom, blackhole)"
+                );
             }
+            outbound_tags.insert(tag);
         }
 
         if let Some(routing) = &self.routing {
             for (idx, rule) in routing.rules.iter().enumerate() {
-                let known = self
-                    .outbounds
-                    .iter()
-                    .any(|o| o.tag.as_deref() == Some(rule.outbound_tag.as_str()));
-                if !known {
+                if !outbound_tags.contains(&rule.outbound_tag) {
                     bail!(
                         "routing.rules[{idx}]: unknown outboundTag '{}'",
                         rule.outbound_tag
