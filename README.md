@@ -4,16 +4,17 @@ A VPN/proxy server node written in Rust that reads Xray-core `config.json` files
 
 The goal is a single static binary with predictable memory use and no garbage-collector pauses, aimed at running many users per node behind panels such as 3x-ui, Marzban and XrayR.
 
-> Status: early development. The server side of VLESS over TCP/TLS works and is covered by tests. It has not been load-tested or audited yet, so do not rely on it for production traffic.
+> Status: early development. VLESS over TCP with TLS or REALITY, including XTLS Vision, works and is covered by tests that emulate an Xray client. It has not yet been tested against real Xray/sing-box clients at scale, load-tested or audited, so do not rely on it for production traffic.
 
 ## What works today
 
 | Area | Supported |
 | --- | --- |
 | Inbound | VLESS (no encryption), UUID auth, TCP and UDP relay |
+| Flow | `xtls-rprx-vision` with raw TCP copy after the inner TLS 1.3 handshake |
 | Fallbacks | Match by SNI and ALPN, PROXY protocol v1 (`xver: 1`) |
-| Transport | TCP (`tcp` / `raw`) |
-| Security | TLS 1.2 / 1.3 via rustls, PEM file or inline certs, ALPN |
+| Transport | TCP (`tcp` / `raw`), WebSocket (`ws`, path/Host check, `?ed=` early data) |
+| Security | TLS 1.2 / 1.3 via rustls, PEM file or inline certs, ALPN; REALITY (`serverNames`, `shortIds`, `maxTimeDiff`, client version bounds, unauthenticated traffic forwarded to `dest`) |
 | Outbounds | `freedom` (domainStrategy, redirect), `blackhole` |
 | Routing | `inboundTag`, `domain` (plain, `full:`, `domain:`, `keyword:`), `ip` (IP, CIDR, `geoip:private`), `port`, `network` |
 | Timeouts | 4s handshake, 300s idle for TCP, 60s idle for UDP (Xray defaults) |
@@ -23,8 +24,9 @@ Anything oxray cannot handle yet (for example `geosite:`, `regexp:`, `geoip:cn`,
 
 ## Not yet supported
 
-- REALITY and XTLS Vision (`flow: xtls-rprx-vision` is accepted but falls back to a plain stream)
-- WebSocket, gRPC, HTTPUpgrade and XHTTP transports
+- gRPC, HTTPUpgrade and XHTTP transports
+- REALITY handshake mimicry: the TLS 1.3 handshake comes from rustls rather than copying the `dest` server's, so a passive observer comparing the two could tell them apart
+- XTLS Vision over WebSocket or other non-raw transports (Xray does not support this either)
 - VMess, Trojan, Shadowsocks
 - Mux, GeoIP/GeoSite databases, sniffing
 - Traffic statistics and the gRPC API used by panels
@@ -44,6 +46,7 @@ The binary is written to `target/release/oxray`.
 
 ```bash
 oxray uuid                         # generate a client UUID
+oxray x25519                       # generate a REALITY key pair
 oxray test -c config.json          # validate a config without binding ports
 oxray run -c config.json           # start the node
 oxray version
@@ -51,7 +54,10 @@ oxray version
 
 `oxray -c config.json` is a shorthand for `oxray run`. Log verbosity follows `log.loglevel` in the config and can be overridden with `RUST_LOG`, for example `RUST_LOG=oxray=debug`.
 
-See [config.example.json](config.example.json) for a VLESS + TLS node with a fallback to a local web server and private networks blocked.
+Example configs:
+
+- [config.example.json](config.example.json): VLESS + TLS with a fallback to a local web server and private networks blocked
+- [config.reality.example.json](config.reality.example.json): VLESS + REALITY + Vision (fill in `privateKey` from `oxray x25519` first)
 
 ## Development
 
@@ -61,12 +67,15 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
-The integration test in `tests/vless_tls_e2e.rs` starts a real node with a self-signed certificate and checks TCP relay, UDP relay, fallback and blackhole routing end to end.
+Integration tests start a real node and drive it like a client would:
+
+- `tests/vless_tls_e2e.rs`: TLS, TCP and UDP relay, fallback, blackhole routing
+- `tests/phase2_e2e.rs`: WebSocket with early data; Vision over TLS and over REALITY, where the test client switches both directions to raw TCP the way Xray does and advertises the same signature algorithms as Chrome; REALITY forwarding of unauthenticated probes to `dest`
 
 ## Roadmap
 
 1. Core node: VLESS, TCP/TLS, freedom/blackhole, basic routing (done)
-2. Anti-censorship: REALITY, XTLS Vision, WebSocket, gRPC, XHTTP
+2. Anti-censorship: REALITY, XTLS Vision, WebSocket (done); gRPC, XHTTP, REALITY handshake mimicry
 3. Operations: VMess, Trojan, Shadowsocks 2022, GeoIP/GeoSite routing, traffic stats and the Xray gRPC API for panel integration
 
 ## License

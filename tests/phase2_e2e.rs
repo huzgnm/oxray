@@ -23,16 +23,14 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use oxray::config::XrayConfig;
 use oxray::net::addr::{Address, Destination};
-use oxray::protocol::vision::{
-    encode_vision_block, VisionUnpadder, COMMAND_PADDING_CONTINUE, COMMAND_PADDING_DIRECT,
-    FLOW_VISION,
-};
+use oxray::protocol::vision::{TrafficState, VisionReader, VisionWriter, FLOW_VISION};
 use oxray::protocol::vless::{encode_request_header, VlessCommand};
 use oxray::server::Server;
 use oxray::transport::reality::{
     compute_reality_cert_hmac, extract_ed25519_pub_and_sig_from_der, generate_x25519_keypair,
     seal_reality_client_hello,
 };
+use oxray::transport::record::TlsRecordReader;
 use oxray::transport::tls::ensure_crypto_provider;
 
 fn generate_test_cert(domain: &str) -> (String, String, CertificateDer<'static>) {
@@ -70,6 +68,157 @@ async fn spawn_tcp_echo() -> std::net::SocketAddr {
         }
     });
     addr
+}
+
+// ---------- Helpers that mimic an Xray client running XTLS Vision ----------
+
+/// Inner TLS ClientHello as a browser would send it through the proxy (contents irrelevant).
+fn inner_client_hello() -> Vec<u8> {
+    let mut rec = vec![
+        0x16, 0x03, 0x01, 0x00, 0x30, 0x01, 0x00, 0x00, 0x2c, 0x03, 0x03,
+    ];
+    rec.extend_from_slice(&[0x33; 0x2c - 2]);
+    rec
+}
+
+/// Inner TLS 1.3 ServerHello (TLS_AES_128_GCM_SHA256 + supported_versions=TLS 1.3).
+fn inner_server_hello() -> Vec<u8> {
+    let mut body = vec![0x02, 0, 0, 0, 0x03, 0x03];
+    body.extend_from_slice(&[0x11; 32]);
+    body.push(32);
+    body.extend_from_slice(&[0x22; 32]);
+    body.extend_from_slice(&[0x13, 0x01, 0x00]);
+    let exts = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+    let hs_len = body.len() - 4;
+    body[1..4].copy_from_slice(&(hs_len as u32).to_be_bytes()[1..]);
+    let mut rec = vec![0x16, 0x03, 0x03];
+    rec.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&body);
+    rec
+}
+
+/// First inner application-data record: the client sends it with `PaddingDirect`.
+const INNER_APP_1: &[u8] = &[
+    0x17, 0x03, 0x03, 0x00, 0x06, b'u', b'p', b'-', b'o', b'n', b'e',
+];
+/// Second inner record: the client writes it on raw TCP, outside the outer TLS layer.
+const INNER_APP_2: &[u8] = &[
+    0x17, 0x03, 0x03, 0x00, 0x06, b'u', b'p', b'-', b't', b'w', b'o',
+];
+
+/// Target that answers the inner ClientHello with a TLS 1.3 ServerHello, then echoes.
+async fn spawn_inner_tls_target() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut hello = vec![0u8; inner_client_hello().len()];
+                if sock.read_exact(&mut hello).await.is_err() {
+                    return;
+                }
+                assert_eq!(hello, inner_client_hello());
+                sock.write_all(&inner_server_hello()).await.unwrap();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = sock.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// rustls client driven by hand so the test can leave TLS for raw TCP like Xray does.
+struct ManualTlsClient {
+    conn: rustls::ClientConnection,
+    tcp: TcpStream,
+    pending: Vec<u8>,
+}
+
+impl ManualTlsClient {
+    async fn connect(connector: &TlsConnector, addr: std::net::SocketAddr, sni: &str) -> Self {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let sni = ServerName::try_from(sni.to_string()).unwrap();
+        let tls = connector
+            .connect(sni, TlsRecordReader::new(tcp))
+            .await
+            .unwrap();
+        let (io, conn) = tls.into_inner();
+        let (tcp, pending) = io.into_parts();
+        Self { conn, tcp, pending }
+    }
+
+    async fn write_tls(&mut self, data: &[u8]) {
+        use std::io::Write;
+        self.conn.writer().write_all(data).unwrap();
+        let mut out = Vec::new();
+        while self.conn.wants_write() {
+            self.conn.write_tls(&mut out).unwrap();
+        }
+        self.tcp.write_all(&out).await.unwrap();
+    }
+
+    async fn write_raw(&mut self, data: &[u8]) {
+        self.tcp.write_all(data).await.unwrap();
+    }
+
+    async fn read_tls(&mut self) -> Vec<u8> {
+        use std::io::Read;
+        loop {
+            let mut buf = vec![0u8; 16 * 1024];
+            match self.conn.reader().read(&mut buf) {
+                Ok(0) => panic!("server closed the TLS stream"),
+                Ok(n) => return buf[..n].to_vec(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("TLS read failed: {e}"),
+            }
+            let record = self.next_record().await;
+            let mut rd: &[u8] = &record;
+            while !rd.is_empty() {
+                self.conn.read_tls(&mut rd).unwrap();
+                self.conn.process_new_packets().unwrap();
+            }
+        }
+    }
+
+    fn drain_tls(&mut self) -> Vec<u8> {
+        use std::io::Read;
+        let mut out = Vec::new();
+        let _ = self.conn.reader().read_to_end(&mut out);
+        out
+    }
+
+    async fn read_raw(&mut self) -> Vec<u8> {
+        if !self.pending.is_empty() {
+            return std::mem::take(&mut self.pending);
+        }
+        let mut buf = vec![0u8; 4096];
+        let n = self.tcp.read(&mut buf).await.unwrap();
+        assert!(n > 0, "server closed raw TCP early");
+        buf[..n].to_vec()
+    }
+
+    async fn next_record(&mut self) -> Vec<u8> {
+        let mut tmp = [0u8; 4096];
+        while self.pending.len() < 5 {
+            let n = self.tcp.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF");
+            self.pending.extend_from_slice(&tmp[..n]);
+        }
+        let len = 5 + u16::from_be_bytes([self.pending[3], self.pending[4]]) as usize;
+        while self.pending.len() < len {
+            let n = self.tcp.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF");
+            self.pending.extend_from_slice(&tmp[..n]);
+        }
+        self.pending.drain(..len).collect()
+    }
 }
 
 // ---------- Test 1: VLESS + WebSocket + TLS (with Xray ?ed=2048 early data) ----------
@@ -213,50 +362,72 @@ async fn vless_xtls_vision_tls_e2e() {
 
     let tls_connector = build_test_tls_connector(cert_der);
 
-    // 2a. Vision TCP flow: client sends padded blocks then raw direct bytes, reads Vision-padded response
+    // 2a. Full Vision session the way an Xray client runs it: padded inner handshake, then
+    //     both directions leave the outer TLS layer and copy on raw TCP.
+    {
+        let target = spawn_inner_tls_target().await;
+        let mut client = ManualTlsClient::connect(&tls_connector, server_addr, "localhost").await;
+        let uuid = *client_uuid.as_bytes();
+        let mut state = TrafficState::default();
+        let mut writer = VisionWriter::new(uuid, None);
+        let mut reader = VisionReader::new(uuid);
+
+        let dest = Destination::tcp(Address::Ipv4(Ipv4Addr::LOCALHOST), target.port());
+        let mut first =
+            encode_request_header(&client_uuid, FLOW_VISION, &VlessCommand::Tcp(dest)).unwrap();
+        let (block, direct) = writer.encode(&inner_client_hello(), &mut state);
+        assert!(!direct);
+        first.extend_from_slice(&block);
+        client.write_tls(&first).await;
+
+        // VLESS response header + padded inner ServerHello.
+        let mut down = Vec::new();
+        let mut header_seen = false;
+        while down.len() < inner_server_hello().len() {
+            let mut chunk = client.read_tls().await;
+            if !header_seen {
+                assert_eq!(&chunk[..2], &[0x00, 0x00]);
+                chunk.drain(..2);
+                header_seen = true;
+            }
+            down.extend(reader.process(&chunk, &mut state).unwrap());
+        }
+        assert_eq!(down, inner_server_hello());
+
+        // Client: first app-data record with PaddingDirect, then raw TCP.
+        let (block, direct) = writer.encode(INNER_APP_1, &mut state);
+        assert!(
+            direct,
+            "client must switch to direct after inner TLS 1.3 app data"
+        );
+        client.write_tls(&block).await;
+        client.write_raw(INNER_APP_2).await;
+
+        // Server: echoes through TLS until its own PaddingDirect, then raw TCP.
+        let mut down = Vec::new();
+        while !reader.switched_to_direct() {
+            let chunk = client.read_tls().await;
+            down.extend(reader.process(&chunk, &mut state).unwrap());
+        }
+        down.extend(client.drain_tls());
+        while down.len() < INNER_APP_1.len() + INNER_APP_2.len() {
+            down.extend(client.read_raw().await);
+        }
+        assert_eq!(down, [INNER_APP_1, INNER_APP_2].concat());
+    }
+
+    // 2c. A Vision user that connects without the flow is rejected, as in Xray.
     {
         let tcp = TcpStream::connect(server_addr).await.unwrap();
         let sni = ServerName::try_from("localhost").unwrap();
         let mut tls = tls_connector.connect(sni, tcp).await.unwrap();
-
         let dest = Destination::tcp(Address::Ipv4(Ipv4Addr::LOCALHOST), echo_addr.port());
-        let vless_hdr =
-            encode_request_header(&client_uuid, FLOW_VISION, &VlessCommand::Tcp(dest)).unwrap();
-        tls.write_all(&vless_hdr).await.unwrap();
-
-        let mut vision_wire = Vec::new();
-        encode_vision_block(
-            &mut vision_wire,
-            Some(client_uuid.as_bytes()),
-            COMMAND_PADDING_CONTINUE,
-            b"vision-part1-",
-            42,
-        );
-        encode_vision_block(
-            &mut vision_wire,
-            None,
-            COMMAND_PADDING_DIRECT,
-            b"part2-",
-            18,
-        );
-        vision_wire.extend_from_slice(b"direct-tail");
-
-        tls.write_all(&vision_wire).await.unwrap();
-        tls.flush().await.unwrap();
-
-        let mut resp_hdr = [0u8; 2];
-        tls.read_exact(&mut resp_hdr).await.unwrap();
-        assert_eq!(resp_hdr, [0x00, 0x00]);
-
-        let mut unpadder = VisionUnpadder::new(*client_uuid.as_bytes());
-        let mut echoed = Vec::new();
-        let mut chunk = Vec::new();
-        while echoed.len() < b"vision-part1-part2-direct-tail".len() {
-            let n = unpadder.read_payload(&mut tls, &mut chunk).await.unwrap();
-            assert!(n > 0);
-            echoed.extend_from_slice(&chunk);
-        }
-        assert_eq!(&echoed, b"vision-part1-part2-direct-tail");
+        let hdr = encode_request_header(&client_uuid, "", &VlessCommand::Tcp(dest)).unwrap();
+        tls.write_all(&hdr).await.unwrap();
+        tls.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tls.read(&mut buf).await.unwrap_or(0);
+        assert_eq!(n, 0, "Vision user without flow must be rejected");
     }
 
     // 2b. Vision rejects UDP/443 (QUIC)
@@ -403,8 +574,17 @@ fn build_tls13_client_hello(sni: &str, client_pub: &[u8; 32]) -> Vec<u8> {
     // 3. supported_groups (0x000a): X25519 (0x001d)
     exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]);
 
-    // 4. signature_algorithms (0x000d): Ed25519 (0x0807), ECDSA-P256 (0x0403)
-    exts.extend_from_slice(&[0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x08, 0x07, 0x04, 0x03]);
+    // 4. signature_algorithms (0x000d): exactly what Chrome / the uTLS "chrome" fingerprint
+    //    sends. Ed25519 is deliberately absent, as it is for every browser fingerprint.
+    let sig_algs: [u16; 8] = [
+        0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601,
+    ];
+    exts.extend_from_slice(&0x000du16.to_be_bytes());
+    exts.extend_from_slice(&((2 + sig_algs.len() * 2) as u16).to_be_bytes());
+    exts.extend_from_slice(&((sig_algs.len() * 2) as u16).to_be_bytes());
+    for alg in sig_algs {
+        exts.extend_from_slice(&alg.to_be_bytes());
+    }
 
     // 5. key_share (0x0033): X25519 (0x001d, 32 bytes)
     exts.extend_from_slice(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
@@ -465,7 +645,6 @@ async fn reality_auth_vision_and_camouflage_mirror_e2e() {
         .unwrap();
 
     let client_uuid = Uuid::new_v4();
-    let echo_addr = spawn_tcp_echo().await;
 
     // Start a camouflage HTTPS server (simulating www.microsoft.com:443)
     let (camo_cert_pem, camo_key_pem, camo_cert_der) = generate_test_cert("camo.example.com");
@@ -724,50 +903,81 @@ async fn reality_auth_vision_and_camouflage_mirror_e2e() {
         let c_fin_rec = encrypt_tls13_record(&c_hs_key, &c_hs_iv, 0, 0x16, &c_fin_msg);
         tcp.write_all(&c_fin_rec).await.unwrap();
 
-        // Send VLESS + XTLS-Vision request inside TLS 1.3 Application Data over REALITY!
-        let dest = Destination::tcp(Address::Ipv4(Ipv4Addr::LOCALHOST), echo_addr.port());
+        // VLESS + Vision over REALITY, driven like an Xray client: padded inner handshake,
+        // then both directions switch to raw TCP.
+        let target = spawn_inner_tls_target().await;
+        let uuid = *client_uuid.as_bytes();
+        let mut state = TrafficState::default();
+        let mut writer = VisionWriter::new(uuid, None);
+        let mut reader = VisionReader::new(uuid);
+
+        let dest = Destination::tcp(Address::Ipv4(Ipv4Addr::LOCALHOST), target.port());
         let mut app_payload =
             encode_request_header(&client_uuid, FLOW_VISION, &VlessCommand::Tcp(dest)).unwrap();
-        encode_vision_block(
-            &mut app_payload,
-            Some(client_uuid.as_bytes()),
-            COMMAND_PADDING_DIRECT,
-            b"hello-reality-vision",
-            24,
-        );
-        let app_rec = encrypt_tls13_record(&c_app_key, &c_app_iv, 0, 0x17, &app_payload);
+        let (block, _) = writer.encode(&inner_client_hello(), &mut state);
+        app_payload.extend_from_slice(&block);
+        let mut c_app_seq = 0u64;
+        let app_rec = encrypt_tls13_record(&c_app_key, &c_app_iv, c_app_seq, 0x17, &app_payload);
+        c_app_seq += 1;
         tcp.write_all(&app_rec).await.unwrap();
-        tcp.flush().await.unwrap();
 
-        // Read encrypted TLS 1.3 Application Data response (skip NewSessionTicket 0x16 records)
+        // Reads one server record and returns its application data (skips session tickets).
         let mut s_app_seq = 0u64;
-        let mut app_resp = Vec::new();
-        loop {
+        async fn read_app_record(
+            tcp: &mut TcpStream,
+            key: &[u8],
+            iv: &[u8],
+            seq: &mut u64,
+        ) -> Option<Vec<u8>> {
             let mut rec_hdr = [0u8; 5];
             tcp.read_exact(&mut rec_hdr).await.unwrap();
+            assert_eq!(rec_hdr[0], 0x17, "expected an encrypted TLS record");
             let rec_len = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
             let mut rec_body = vec![0u8; rec_len];
             tcp.read_exact(&mut rec_body).await.unwrap();
-            let (inner_type, plain) =
-                decrypt_tls13_record(&s_app_key, &s_app_iv, s_app_seq, &rec_hdr, &rec_body);
-            s_app_seq += 1;
-            if inner_type == 0x17 {
-                app_resp.extend_from_slice(&plain);
-                if app_resp.len() >= 2 + 16 + 5 + b"hello-reality-vision".len() {
-                    break;
-                }
-            }
+            let (inner_type, plain) = decrypt_tls13_record(key, iv, *seq, &rec_hdr, &rec_body);
+            *seq += 1;
+            (inner_type == 0x17).then_some(plain)
         }
 
-        assert_eq!(&app_resp[..2], &[0x00, 0x00]);
-        let mut cursor = std::io::Cursor::new(&app_resp[2..]);
-        let mut unpadder = VisionUnpadder::new(*client_uuid.as_bytes());
-        let mut echoed = Vec::new();
-        unpadder
-            .read_payload(&mut cursor, &mut echoed)
-            .await
-            .unwrap();
-        assert_eq!(&echoed, b"hello-reality-vision");
+        let mut down = Vec::new();
+        let mut header_seen = false;
+        while down.len() < inner_server_hello().len() {
+            let Some(mut chunk) =
+                read_app_record(&mut tcp, &s_app_key, &s_app_iv, &mut s_app_seq).await
+            else {
+                continue;
+            };
+            if !header_seen {
+                assert_eq!(&chunk[..2], &[0x00, 0x00]);
+                chunk.drain(..2);
+                header_seen = true;
+            }
+            down.extend(reader.process(&chunk, &mut state).unwrap());
+        }
+        assert_eq!(down, inner_server_hello());
+
+        let (block, direct) = writer.encode(INNER_APP_1, &mut state);
+        assert!(direct);
+        let rec = encrypt_tls13_record(&c_app_key, &c_app_iv, c_app_seq, 0x17, &block);
+        tcp.write_all(&rec).await.unwrap();
+        tcp.write_all(INNER_APP_2).await.unwrap();
+
+        let mut down = Vec::new();
+        while !reader.switched_to_direct() {
+            if let Some(chunk) =
+                read_app_record(&mut tcp, &s_app_key, &s_app_iv, &mut s_app_seq).await
+            {
+                down.extend(reader.process(&chunk, &mut state).unwrap());
+            }
+        }
+        let mut buf = [0u8; 256];
+        while down.len() < INNER_APP_1.len() + INNER_APP_2.len() {
+            let n = tcp.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            down.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(down, [INNER_APP_1, INNER_APP_2].concat());
     }
 
     // 3b. Unauthenticated browser/prober -> transparently mirrored to camouflage HTTPS server!

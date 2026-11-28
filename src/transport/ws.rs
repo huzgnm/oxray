@@ -245,3 +245,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
             .map_err(io::Error::other)
     }
 }
+
+impl<S> crate::transport::IntoXtls for WsStream<S> {
+    /// Vision only works when TLS/REALITY sits directly on TCP, never under WebSocket.
+    fn into_xtls(self) -> Result<crate::transport::XtlsParts, Self> {
+        Err(self)
+    }
+}

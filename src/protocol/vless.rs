@@ -16,7 +16,7 @@ use crate::net::idle::{
 };
 use crate::protocol::vision::{relay_vless_vision, FLOW_VISION, FLOW_VISION_UDP443};
 use crate::router::Router;
-use crate::transport::ConnectionMeta;
+use crate::transport::{ConnectionMeta, IntoXtls};
 
 pub const VLESS_VERSION: u8 = 0x00;
 
@@ -156,7 +156,7 @@ impl VlessHandler {
         router: Arc<Router>,
     ) -> Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        S: AsyncRead + AsyncWrite + IntoXtls + Unpin + Send + 'static,
     {
         let mut recorded = Vec::with_capacity(64);
         let header_res = tokio::time::timeout(
@@ -197,17 +197,31 @@ impl VlessHandler {
             .authenticate(&header.uuid)
             .ok_or_else(|| anyhow!("authenticated client disappeared"))?;
 
-        let use_vision = matches!(header.flow.as_str(), FLOW_VISION | FLOW_VISION_UDP443);
-
-        if use_vision && !client.flow.is_empty() && client.flow != header.flow {
-            tracing::debug!(
-                inbound = %self.tag,
-                user = %client.email,
-                configured_flow = %client.flow,
-                requested_flow = %header.flow,
-                "client requested different Vision flow variant"
-            );
-        }
+        // Same rules as Xray's VLESS inbound: a Vision user must use Vision for TCP, and a
+        // non-Vision user cannot opt into it.
+        let account_vision = client.flow.starts_with(FLOW_VISION);
+        let use_vision = match header.flow.as_str() {
+            "" => {
+                if account_vision && matches!(header.command, VlessCommand::Tcp(_)) {
+                    bail!(
+                        "user {} requires flow {FLOW_VISION} but the client sent none",
+                        client.email
+                    );
+                }
+                false
+            }
+            FLOW_VISION | FLOW_VISION_UDP443 => {
+                if !account_vision {
+                    bail!(
+                        "user {} is not allowed to use flow {}",
+                        client.email,
+                        header.flow
+                    );
+                }
+                true
+            }
+            other => bail!("unsupported VLESS flow '{other}'"),
+        };
 
         match header.command {
             VlessCommand::Tcp(dest) => {
@@ -225,11 +239,11 @@ impl VlessHandler {
                 let mut remote = outbound.dial_tcp(&dest).await?;
 
                 if use_vision {
-                    if !meta.is_tls_or_reality {
-                        bail!("XTLS-Vision requires outer TLS or REALITY transport");
-                    }
+                    let Ok(parts) = stream.into_xtls() else {
+                        bail!("XTLS Vision requires TLS or REALITY directly over TCP");
+                    };
                     let (up, down) =
-                        relay_vless_vision(stream, remote, header.uuid, header.version).await?;
+                        relay_vless_vision(parts, remote, header.uuid, header.version).await?;
                     tracing::debug!(
                         inbound = %self.tag,
                         user = %client.email,

@@ -19,6 +19,12 @@ impl<S> PrefixedStream<S> {
             inner,
         }
     }
+
+    /// Returns the inner stream and the part of the prefix that was not replayed yet.
+    pub fn into_parts(mut self) -> (S, Vec<u8>) {
+        let rest = self.prefix.split_off(self.pos);
+        (self.inner, rest)
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {

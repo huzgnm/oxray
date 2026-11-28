@@ -1,5 +1,6 @@
 pub mod prefixed;
 pub mod reality;
+pub mod record;
 pub mod tls;
 pub mod ws;
 
@@ -12,6 +13,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 
 use crate::transport::prefixed::PrefixedStream;
+use crate::transport::record::TlsRecordReader;
 
 /// Metadata extracted from the transport layer (TCP / TLS / REALITY) for protocol handlers and fallbacks.
 #[derive(Debug, Clone)]
@@ -26,8 +28,42 @@ pub struct ConnectionMeta {
 /// Unified stream type over plain TCP, TLS-wrapped TCP, or REALITY TLS 1.3 over PrefixedStream.
 pub enum InboundStream {
     Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
-    Reality(Box<TlsStream<PrefixedStream<TcpStream>>>),
+    Tls(Box<TlsStream<TlsRecordReader<TcpStream>>>),
+    Reality(Box<TlsStream<TlsRecordReader<PrefixedStream<TcpStream>>>>),
+}
+
+/// The pieces XTLS Vision needs to leave the outer TLS layer and copy on raw TCP.
+pub struct XtlsParts {
+    pub conn: rustls::ServerConnection,
+    pub tcp: TcpStream,
+    /// Bytes already read from `tcp` but not yet fed to `conn`.
+    pub pending: Vec<u8>,
+}
+
+/// Streams that can be taken apart for XTLS Vision direct copy.
+pub trait IntoXtls: Sized {
+    /// Returns the raw parts, or gives the stream back if it is not TLS/REALITY over raw TCP.
+    fn into_xtls(self) -> Result<XtlsParts, Self>;
+}
+
+impl IntoXtls for InboundStream {
+    fn into_xtls(self) -> Result<XtlsParts, Self> {
+        match self {
+            InboundStream::Plain(_) => Err(self),
+            InboundStream::Tls(tls) => {
+                let (io, conn) = tls.into_inner();
+                let (tcp, pending) = io.into_parts();
+                Ok(XtlsParts { conn, tcp, pending })
+            }
+            InboundStream::Reality(tls) => {
+                let (io, conn) = tls.into_inner();
+                let (prefixed, mut pending) = io.into_parts();
+                let (tcp, unreplayed) = prefixed.into_parts();
+                pending.extend_from_slice(&unreplayed);
+                Ok(XtlsParts { conn, tcp, pending })
+            }
+        }
+    }
 }
 
 impl AsyncRead for InboundStream {

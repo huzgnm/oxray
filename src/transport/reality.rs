@@ -11,8 +11,9 @@ use ring::hkdf::{KeyType, Prk, Salt, HKDF_SHA256};
 use ring::hmac;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
+use rustls::{ServerConfig, SignatureAlgorithm, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
@@ -20,7 +21,9 @@ use tokio_rustls::TlsAcceptor;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::config::RealitySettings;
+use crate::net::idle::{copy_bidirectional_idle, CONN_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT};
 use crate::transport::prefixed::PrefixedStream;
+use crate::transport::record::TlsRecordReader;
 use crate::transport::tls::ensure_crypto_provider;
 use crate::transport::ConnectionMeta;
 
@@ -82,7 +85,7 @@ pub struct RealityAcceptor {
 
 pub enum RealityAcceptOutcome {
     Authenticated {
-        stream: Box<TlsStream<PrefixedStream<TcpStream>>>,
+        stream: Box<TlsStream<TlsRecordReader<PrefixedStream<TcpStream>>>>,
         meta: ConnectionMeta,
         client_version: (u8, u8, u8),
     },
@@ -125,21 +128,14 @@ impl RealityAcceptor {
         local_addr: std::net::SocketAddr,
     ) -> Result<RealityAcceptOutcome> {
         let mut raw_bytes = Vec::with_capacity(1024);
+        let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
 
         // Read 5-byte TLS record header
         let mut rec_hdr = [0u8; 5];
-        match tcp.read_exact(&mut rec_hdr).await {
-            Ok(_) => raw_bytes.extend_from_slice(&rec_hdr),
-            Err(e) => {
-                if !raw_bytes.is_empty() {
-                    let _ = self
-                        .mirror_to_dest(tcp, &raw_bytes, peer_addr, local_addr)
-                        .await;
-                    return Ok(RealityAcceptOutcome::MirroredToDest);
-                }
-                return Err(e.into());
-            }
-        }
+        tokio::time::timeout_at(deadline, tcp.read_exact(&mut rec_hdr))
+            .await
+            .map_err(|_| anyhow!("REALITY: ClientHello not received in time"))??;
+        raw_bytes.extend_from_slice(&rec_hdr);
 
         let content_type = rec_hdr[0];
         let rec_len = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
@@ -151,7 +147,9 @@ impl RealityAcceptor {
         }
 
         let mut body = vec![0u8; rec_len];
-        tcp.read_exact(&mut body).await?;
+        tokio::time::timeout_at(deadline, tcp.read_exact(&mut body))
+            .await
+            .map_err(|_| anyhow!("REALITY: ClientHello not received in time"))??;
         raw_bytes.extend_from_slice(&body);
 
         // Parse ClientHello and authenticate REALITY session_id
@@ -167,10 +165,10 @@ impl RealityAcceptor {
 
         // Build ephemeral TLS 1.3 ServerConfig with HMAC-SHA512-signed Ed25519 certificate
         let tls_acceptor = build_reality_tls_acceptor(&auth.auth_key)?;
-        let prefixed = PrefixedStream::new(raw_bytes, tcp);
-        let tls_stream = tls_acceptor
-            .accept(prefixed)
+        let prefixed = TlsRecordReader::new(PrefixedStream::new(raw_bytes, tcp));
+        let tls_stream = tokio::time::timeout_at(deadline, tls_acceptor.accept(prefixed))
             .await
+            .map_err(|_| anyhow!("REALITY TLS 1.3 handshake timed out"))?
             .context("REALITY TLS 1.3 handshake failed after client auth")?;
 
         let (_, conn) = tls_stream.get_ref();
@@ -311,7 +309,7 @@ impl RealityAcceptor {
         if !raw_bytes.is_empty() {
             backend.write_all(raw_bytes).await?;
         }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+        let _ = copy_bidirectional_idle(&mut client, &mut backend, CONN_IDLE_TIMEOUT).await;
         Ok(())
     }
 }
@@ -531,6 +529,32 @@ pub fn compute_reality_cert_hmac(auth_key: &[u8; 32], ed25519_pub: &[u8]) -> [u8
     out
 }
 
+/// Signing key that always signs `CertificateVerify` with Ed25519, even when the client did not
+/// list Ed25519 in `signature_algorithms`.
+///
+/// Browser fingerprints used by Xray clients (chrome, firefox, safari, ...) never advertise
+/// Ed25519, so stock rustls would abort with `NoSignatureSchemesInCommon`. Xray's REALITY server
+/// signs with Ed25519 regardless, and the uTLS-based client accepts it because it verifies
+/// against its own supported list rather than the advertised one.
+#[derive(Debug)]
+struct AlwaysEd25519 {
+    inner: Arc<dyn SigningKey>,
+}
+
+impl SigningKey for AlwaysEd25519 {
+    fn choose_scheme(&self, _offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        self.inner.choose_scheme(&[SignatureScheme::ED25519])
+    }
+
+    fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+        self.inner.public_key()
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.inner.algorithm()
+    }
+}
+
 /// Builds a per-connection TLS 1.3 `TlsAcceptor` carrying an ephemeral Ed25519 certificate whose
 /// X.509 signature is `HMAC-SHA512(authKey, ed25519PubKey)`, verifiable by REALITY clients.
 fn build_reality_tls_acceptor(auth_key: &[u8; 32]) -> Result<TlsAcceptor> {
@@ -545,12 +569,14 @@ fn build_reality_tls_acceptor(auth_key: &[u8; 32]) -> Result<TlsAcceptor> {
     let cert_der = build_ed25519_x509_der(pub_key, &hmac_sig);
 
     let cert = CertificateDer::from(cert_der);
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8_doc.as_ref().to_vec()));
+    let pkcs8 = PrivatePkcs8KeyDer::from(pkcs8_doc.as_ref().to_vec());
+    let ed25519 = rustls::crypto::ring::sign::any_eddsa_type(&pkcs8)
+        .map_err(|e| anyhow!("failed to load ephemeral Ed25519 key: {e}"))?;
+    let certified = CertifiedKey::new(vec![cert], Arc::new(AlwaysEd25519 { inner: ed25519 }));
 
     let mut cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .context("failed to build ephemeral REALITY rustls ServerConfig")?;
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
 
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(cfg)))

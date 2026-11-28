@@ -12,6 +12,7 @@ use crate::net::idle::HANDSHAKE_TIMEOUT;
 use crate::protocol::vless::VlessHandler;
 use crate::router::Router;
 use crate::transport::reality::{RealityAcceptOutcome, RealityAcceptor};
+use crate::transport::record::TlsRecordReader;
 use crate::transport::tls::build_tls_acceptor;
 use crate::transport::ws::WsAcceptor;
 use crate::transport::{ConnectionMeta, InboundStream};
@@ -142,7 +143,7 @@ impl Server {
                                     ),
                                     SecurityLayer::Tls(acceptor) => match tokio::time::timeout(
                                         HANDSHAKE_TIMEOUT,
-                                        acceptor.accept(tcp_stream),
+                                        acceptor.accept(TlsRecordReader::new(tcp_stream)),
                                     )
                                     .await
                                     {
