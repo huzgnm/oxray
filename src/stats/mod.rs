@@ -7,12 +7,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 
 use crate::config::PolicyConfig;
+use crate::net::ratelimit::{SessionControls, TokenBucket};
 
-/// Per-level connection and unique-IP limits configured under `policy.levels.<level>`.
+/// Per-level connection, unique-IP, bandwidth, and traffic-quota limits under `policy.levels.<level>`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LevelLimit {
     pub max_connections: Option<usize>,
     pub max_ips: Option<usize>,
+    pub uplink_rate_limit: Option<u64>,
+    pub downlink_rate_limit: Option<u64>,
+    pub traffic_quota: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +40,8 @@ pub struct StatsRegistry {
     online: RwLock<HashMap<String, Arc<AtomicI64>>>,
     online_ips: OnlineIpMap,
     level_limits: HashMap<u32, LevelLimit>,
+    user_quotas: RwLock<HashMap<String, u64>>,
+    rate_limiters: RwLock<HashMap<(String, bool, u64), Arc<TokenBucket>>>,
     started_at: Instant,
 }
 
@@ -85,12 +91,23 @@ impl StatsRegistry {
                 if let Ok(lvl) = k.parse::<u32>() {
                     let max_connections = v.max_connections.filter(|&n| n > 0);
                     let max_ips = v.max_ips.filter(|&n| n > 0);
-                    if max_connections.is_some() || max_ips.is_some() {
+                    let uplink_rate_limit = v.uplink_rate_limit.filter(|&n| n > 0);
+                    let downlink_rate_limit = v.downlink_rate_limit.filter(|&n| n > 0);
+                    let traffic_quota = v.traffic_quota.filter(|&n| n > 0);
+                    if max_connections.is_some()
+                        || max_ips.is_some()
+                        || uplink_rate_limit.is_some()
+                        || downlink_rate_limit.is_some()
+                        || traffic_quota.is_some()
+                    {
                         level_limits.insert(
                             lvl,
                             LevelLimit {
                                 max_connections,
                                 max_ips,
+                                uplink_rate_limit,
+                                downlink_rate_limit,
+                                traffic_quota,
                             },
                         );
                     }
@@ -102,7 +119,93 @@ impl StatsRegistry {
             online: RwLock::new(HashMap::new()),
             online_ips: Arc::new(RwLock::new(HashMap::new())),
             level_limits,
+            user_quotas: RwLock::new(HashMap::new()),
+            rate_limiters: RwLock::new(HashMap::new()),
             started_at: Instant::now(),
+        }
+    }
+
+    pub fn set_user_quota(&self, email: &str, quota_bytes: Option<u64>) {
+        if let Ok(mut guard) = self.user_quotas.write() {
+            match quota_bytes.filter(|&q| q > 0) {
+                Some(q) => {
+                    guard.insert(email.to_string(), q);
+                }
+                None => {
+                    guard.remove(email);
+                }
+            }
+        }
+    }
+
+    pub fn effective_quota(&self, email: &str, level: u32) -> Option<u64> {
+        if let Ok(guard) = self.user_quotas.read() {
+            if let Some(&q) = guard.get(email) {
+                return Some(q);
+            }
+        }
+        self.level_limits
+            .get(&level)
+            .or_else(|| self.level_limits.get(&0))
+            .and_then(|l| l.traffic_quota)
+    }
+
+    pub fn user_total_traffic(&self, email: &str) -> u64 {
+        let up = self
+            .get(&format!("user>>>{email}>>>traffic>>>uplink"), false)
+            .unwrap_or(0)
+            .max(0) as u64;
+        let down = self
+            .get(&format!("user>>>{email}>>>traffic>>>downlink"), false)
+            .unwrap_or(0)
+            .max(0) as u64;
+        up.saturating_add(down)
+    }
+
+    fn get_or_create_bucket(
+        &self,
+        email: &str,
+        is_downlink: bool,
+        rate_bps: u64,
+    ) -> Arc<TokenBucket> {
+        let key = (email.to_string(), is_downlink, rate_bps);
+        if let Ok(guard) = self.rate_limiters.read() {
+            if let Some(b) = guard.get(&key) {
+                return Arc::clone(b);
+            }
+        }
+        if let Ok(mut guard) = self.rate_limiters.write() {
+            return Arc::clone(
+                guard
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(TokenBucket::new(rate_bps))),
+            );
+        }
+        Arc::new(TokenBucket::new(rate_bps))
+    }
+
+    /// Returns shared per-user uplink/downlink rate limiters and traffic quota for a session.
+    pub fn session_controls(&self, email: &str, level: u32) -> SessionControls {
+        if email.is_empty() {
+            return SessionControls::default();
+        }
+        let limit = self
+            .level_limits
+            .get(&level)
+            .or_else(|| self.level_limits.get(&0))
+            .copied()
+            .unwrap_or_default();
+        let uplink_limiter = limit
+            .uplink_rate_limit
+            .map(|r| self.get_or_create_bucket(email, false, r));
+        let downlink_limiter = limit
+            .downlink_rate_limit
+            .map(|r| self.get_or_create_bucket(email, true, r));
+        let traffic_quota = self.effective_quota(email, level);
+        SessionControls {
+            uplink_limiter,
+            downlink_limiter,
+            traffic_quota,
         }
     }
 
@@ -153,6 +256,12 @@ impl StatsRegistry {
     ) -> Result<Option<OnlineGuard>> {
         if email.is_empty() {
             return Ok(None);
+        }
+
+        if let Some(quota) = self.effective_quota(email, level) {
+            if self.user_total_traffic(email) >= quota {
+                bail!("user '{email}' has exhausted traffic quota ({quota} bytes)");
+            }
         }
 
         let limit = self

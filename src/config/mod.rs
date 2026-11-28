@@ -101,6 +101,12 @@ pub struct PolicyLevel {
     pub downlink_only: Option<u64>,
     pub max_connections: Option<usize>,
     pub max_ips: Option<usize>,
+    /// Per-user uplink bandwidth limit in bytes/sec (0 or None = unlimited).
+    pub uplink_rate_limit: Option<u64>,
+    /// Per-user downlink bandwidth limit in bytes/sec (0 or None = unlimited).
+    pub downlink_rate_limit: Option<u64>,
+    /// Per-user cumulative traffic quota (uplink + downlink) in bytes (0 or None = unlimited).
+    pub traffic_quota: Option<u64>,
 }
 
 impl XrayConfig {

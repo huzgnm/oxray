@@ -61,6 +61,12 @@ enum Commands {
         #[command(subcommand)]
         action: ApiAction,
     },
+    /// Run a local loopback throughput benchmark across VLESS, Trojan, Shadowsocks 2022, and VMess AEAD
+    Bench {
+        /// Megabytes to transfer per protocol
+        #[arg(short = 'm', long = "megabytes", default_value_t = 16)]
+        megabytes: usize,
+    },
     /// Print version information
     Version,
 }
@@ -139,6 +145,10 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
         },
+        Some(Commands::Bench { megabytes }) => {
+            run_benchmark(megabytes.max(1)).await?;
+            return Ok(());
+        }
         Some(Commands::Version) => {
             println!(
                 "oxray {} (Rust Xray-core compatible server)",
@@ -204,4 +214,251 @@ fn init_logging(loglevel: Option<&str>) {
         .with_target(false)
         .compact()
         .init();
+}
+
+async fn run_benchmark(megabytes: usize) -> Result<()> {
+    use std::net::Ipv4Addr;
+    use std::time::Instant;
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use oxray::net::addr::{Address, Destination};
+    use oxray::protocol::shadowsocks::{
+        generate_ss2022_psk, spawn_ss2022_client_bridge, Ss2022Cipher,
+    };
+    use oxray::protocol::trojan::{encode_trojan_request, TrojanCommand};
+    use oxray::protocol::vless::{encode_request_header, VlessCommand};
+    use oxray::protocol::vmess::spawn_vmess_client_bridge;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let total_bytes = megabytes * 1024 * 1024;
+    let chunk = vec![0xABu8; 64 * 1024];
+
+    // Local sink/echo TCP backend that reads everything and echoes it back
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let echo_port = echo_listener.local_addr()?.port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = echo_listener.accept().await {
+            let _ = s.set_nodelay(true);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 || s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let uuid = Uuid::new_v4();
+    let trojan_pass = "bench-trojan-pass";
+    let ss_psk_b64 = generate_ss2022_psk(16);
+    let ss_psk = STANDARD.decode(&ss_psk_b64)?;
+
+    let cfg_json = format!(
+        r#"{{
+            "inbounds": [
+                {{
+                    "tag": "vless",
+                    "listen": "127.0.0.1",
+                    "port": 0,
+                    "protocol": "vless",
+                    "settings": {{ "clients": [{{ "id": "{uuid}" }}], "decryption": "none" }}
+                }},
+                {{
+                    "tag": "trojan",
+                    "listen": "127.0.0.1",
+                    "port": 0,
+                    "protocol": "trojan",
+                    "settings": {{ "clients": [{{ "password": "{trojan_pass}" }}] }}
+                }},
+                {{
+                    "tag": "ss2022",
+                    "listen": "127.0.0.1",
+                    "port": 0,
+                    "protocol": "shadowsocks",
+                    "settings": {{ "method": "2022-blake3-aes-128-gcm", "password": "{ss_psk_b64}" }}
+                }},
+                {{
+                    "tag": "vmess",
+                    "listen": "127.0.0.1",
+                    "port": 0,
+                    "protocol": "vmess",
+                    "settings": {{ "clients": [{{ "id": "{uuid}", "alterId": 0 }}] }}
+                }}
+            ],
+            "outbounds": [{{ "tag": "direct", "protocol": "freedom" }}]
+        }}"#
+    );
+
+    let server = Server::build(XrayConfig::from_json_str(&cfg_json)?).await?;
+    let addrs = server.bound_addrs();
+    let find_addr = |tag: &str| addrs.iter().find(|(t, _)| t == tag).unwrap().1;
+    let vless_addr = find_addr("vless");
+    let trojan_addr = find_addr("trojan");
+    let ss_addr = find_addr("ss2022");
+    let vmess_addr = find_addr("vmess");
+
+    let (shut_tx, shut_rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        let _ = server
+            .run_until(async move {
+                let _ = shut_rx.await;
+            })
+            .await;
+    });
+
+    let dest = Destination::tcp(Address::Ipv4(Ipv4Addr::LOCALHOST), echo_port);
+    println!(
+        "oxray {} loopback throughput benchmark ({} MiB bidirectional per protocol):",
+        env!("CARGO_PKG_VERSION"),
+        megabytes
+    );
+
+    // 1. VLESS TCP
+    {
+        let start = Instant::now();
+        let mut s = TcpStream::connect(vless_addr).await?;
+        let _ = s.set_nodelay(true);
+        let hdr = encode_request_header(&uuid, "", &VlessCommand::Tcp(dest.clone()))?;
+        s.write_all(&hdr).await?;
+        let (mut r, mut w) = tokio::io::split(s);
+        let c = chunk.clone();
+        let writer = tokio::spawn(async move {
+            let mut rem = total_bytes;
+            while rem > 0 {
+                let n = rem.min(c.len());
+                w.write_all(&c[..n]).await?;
+                rem -= n;
+            }
+            w.shutdown().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let mut resp_hdr = [0u8; 2];
+        r.read_exact(&mut resp_hdr).await?;
+        let mut got = 0usize;
+        let mut rbuf = vec![0u8; 64 * 1024];
+        while got < total_bytes {
+            let n = r.read(&mut rbuf).await?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        writer.await??;
+        print_bench_row("VLESS TCP", got, start.elapsed());
+    }
+
+    // 2. Trojan TCP
+    {
+        let start = Instant::now();
+        let mut s = TcpStream::connect(trojan_addr).await?;
+        let _ = s.set_nodelay(true);
+        let hdr = encode_trojan_request(trojan_pass, &TrojanCommand::Tcp(dest.clone()));
+        s.write_all(&hdr).await?;
+        let (mut r, mut w) = tokio::io::split(s);
+        let c = chunk.clone();
+        let writer = tokio::spawn(async move {
+            let mut rem = total_bytes;
+            while rem > 0 {
+                let n = rem.min(c.len());
+                w.write_all(&c[..n]).await?;
+                rem -= n;
+            }
+            w.shutdown().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let mut got = 0usize;
+        let mut rbuf = vec![0u8; 64 * 1024];
+        while got < total_bytes {
+            let n = r.read(&mut rbuf).await?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        writer.await??;
+        print_bench_row("Trojan TCP", got, start.elapsed());
+    }
+
+    // 3. Shadowsocks 2022 AES-128-GCM
+    {
+        let start = Instant::now();
+        let tcp = TcpStream::connect(ss_addr).await?;
+        let _ = tcp.set_nodelay(true);
+        let s =
+            spawn_ss2022_client_bridge(tcp, Ss2022Cipher::Aes128Gcm, None, ss_psk, &dest).await?;
+        let (mut r, mut w) = tokio::io::split(s);
+        let c = chunk.clone();
+        let writer = tokio::spawn(async move {
+            let mut rem = total_bytes;
+            while rem > 0 {
+                let n = rem.min(c.len());
+                w.write_all(&c[..n]).await?;
+                rem -= n;
+            }
+            w.shutdown().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let mut got = 0usize;
+        let mut rbuf = vec![0u8; 64 * 1024];
+        while got < total_bytes {
+            let n = r.read(&mut rbuf).await?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        writer.await??;
+        print_bench_row("SS2022 AES-128-GCM", got, start.elapsed());
+    }
+
+    // 4. VMess AEAD AES-128-GCM
+    {
+        let start = Instant::now();
+        let tcp = TcpStream::connect(vmess_addr).await?;
+        let _ = tcp.set_nodelay(true);
+        let s = spawn_vmess_client_bridge(tcp, &uuid, &dest, Some("aes-128-gcm")).await?;
+        let (mut r, mut w) = tokio::io::split(s);
+        let c = chunk.clone();
+        let writer = tokio::spawn(async move {
+            let mut rem = total_bytes;
+            while rem > 0 {
+                let n = rem.min(c.len());
+                w.write_all(&c[..n]).await?;
+                rem -= n;
+            }
+            w.shutdown().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let mut got = 0usize;
+        let mut rbuf = vec![0u8; 64 * 1024];
+        while got < total_bytes {
+            let n = r.read(&mut rbuf).await?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        writer.await??;
+        print_bench_row("VMess AEAD AES-128", got, start.elapsed());
+    }
+
+    let _ = shut_tx.send(());
+    let _ = srv_handle.await;
+    Ok(())
+}
+
+fn print_bench_row(label: &str, bytes_one_way: usize, elapsed: std::time::Duration) {
+    let secs = elapsed.as_secs_f64().max(1e-6);
+    let mb_s = (bytes_one_way as f64 / (1024.0 * 1024.0)) / secs;
+    let gbps = (bytes_one_way as f64 * 8.0 / 1e9) / secs;
+    println!(
+        "  {label:<20} {:>8.1} MiB/s ({:>5.2} Gbps)  in {:>6.1} ms",
+        mb_s,
+        gbps,
+        secs * 1000.0
+    );
 }

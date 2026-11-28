@@ -1,28 +1,35 @@
 # oxray
 
-A VPN/proxy server node written in Rust that reads Xray-core `config.json` files and speaks the same wire protocols, so existing clients (Xray, v2rayN, v2rayNG, Shadowrocket, sing-box, Clash Meta) connect without changes.
+A high-performance Xray-core compatible VPN/proxy server node written in pure Rust. `oxray` reads standard Xray `config.json` files (including JSONC comments) and speaks the same wire protocols, so existing clients (Xray, v2rayN, v2rayNG, Shadowrocket, sing-box, Clash Meta) and panels (3x-ui, Marzban, XrayR) connect out of the box.
 
-The goal is a single static binary with predictable memory use and no garbage-collector pauses, aimed at running many users per node behind panels such as 3x-ui, Marzban and XrayR.
+The goal is a single zero-C-dependency binary with predictable low memory usage and no garbage-collector pauses, built for multi-user VPS nodes and relay clusters.
 
-> Status: active development (`v0.6.0`). Full multi-protocol VPN server node: VLESS (+ Vision & Mux/XUDP), VMess AEAD, Trojan, Shadowsocks 2022 (TCP + SIP022 UDP), TLS (multi-cert SNI + `SIGHUP` hot-reload), REALITY, WebSocket, HTTPUpgrade, gRPC, XHTTP, built-in DNS (UDP/DoH/hosts) + `IPIfNonMatch`, `geoip.dat`/`geosite.dat`, BitTorrent blocking, access log file, relay outbounds, and panel gRPC APIs.
+> Status: **`v0.9.0`** — 4 inbounds, 9 outbounds (including pure-Rust userspace WireGuard/WARP), 5 transports, TLS + REALITY + XTLS-Vision, Observatory `leastPing` failover, Prometheus `/metrics`, zero-downtime `SIGHUP` / API config hot-reload, per-user rate & quota enforcement, and Xray gRPC panel APIs.
 
-## What works today
+## Feature Matrix
 
 | Area | Supported |
 | --- | --- |
-| Inbounds | **VLESS** (TCP/UDP, UUID auth, XTLS-Vision, Mux/XUDP `0x03`), **VMess AEAD** (`alterId: 0`, AES-128-GCM / ChaCha20-Poly1305 / None, SHAKE128 chunk masking, anti-replay), **Trojan** (SHA-224 auth, TCP/UDP), **Shadowsocks 2022** (`2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm` TCP+SIP022 UDP, `2022-blake3-chacha20-poly1305` TCP) |
+| Inbounds | **VLESS** (TCP/UDP, UUID auth, XTLS-Vision, Mux/XUDP `0x03`), **VMess AEAD** (`alterId: 0`, AES-128-GCM / ChaCha20-Poly1305 / None, SHAKE128 chunk masking, anti-replay), **Trojan** (SHA-224 auth, TCP/UDP), **Shadowsocks 2022** (`2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm` TCP+UDP & **Multi-User EIH**, `2022-blake3-chacha20-poly1305` TCP) |
 | Flow Control | `xtls-rprx-vision` and `xtls-rprx-vision-udp443` |
 | Fallbacks & Proxy Proto | VLESS & Trojan fallbacks matched by SNI/ALPN; incoming `acceptProxyProtocol` (v1 & v2) and outgoing `xver: 1 / 2` |
-| Transport | TCP (`tcp` / `raw`), **WebSocket** (`ws`, `?ed=...`), **HTTPUpgrade** (`httpupgrade`), **gRPC** (`grpc` `Tun`/`TunMulti`), **XHTTP / SplitHTTP** (`xhttp`/`splithttp`, `stream-one` & `packet-up`) |
-| Security | **TLS 1.2 / 1.3** via rustls (multi-cert SNI, **`SIGHUP` zero-downtime cert hot-reload**, file/inline PEM, ALPN), **REALITY** (X25519 + HKDF-SHA256 + AEAD SessionId auth, ephemeral HMAC-SHA512 Ed25519 cert, seamless `dest` mirroring) |
+| Transports | TCP (`tcp`/`raw`), **WebSocket** (`ws`, `?ed=...`), **HTTPUpgrade** (`httpupgrade`), **gRPC** (`grpc` `Tun`/`TunMulti`), **XHTTP / SplitHTTP** (`xhttp`/`splithttp`, `stream-one` & `packet-up`) |
+| Security | **TLS 1.2 / 1.3** via rustls (multi-cert SNI, `SIGHUP` zero-downtime hot-reload, file/inline PEM, ALPN), **REALITY** (X25519 + HKDF-SHA256 + AEAD SessionId auth, ephemeral HMAC-SHA512 Ed25519 cert, seamless `dest` mirroring) |
+| Outbounds | `freedom` (`domainStrategy`, `redirect`, `sendThrough`), `blackhole`, **`wireguard`** (pure-Rust `boringtun` + `smoltcp` userspace TCP & UDP + Cloudflare WARP `reserved` bytes), `vless` (TCP/TLS), `trojan` (TCP/TLS), `shadowsocks` (SS2022 & EIH), `vmess` (AEAD TCP/TLS), `socks` (SOCKS5), `http` (HTTP `CONNECT` + Basic Auth + TLS) |
+| Routing & Balancers | `domainStrategy` (`AsIs`, `IPIfNonMatch`, `IPOnDemand`), `inboundTag`, `domain` (`full:`, `domain:`, `keyword:`, `regexp:`, `geosite:*`, `geosite:*@attr`, `ext:*`), `ip` (IP, CIDR, `geoip:*`, `ext:*`), `protocol` (`http`, `tls`, `bittorrent`), `port`, `network`, **`routing.balancers`** (`random`, `roundRobin`, **`leastPing`** auto-failover with `fallbackTag`) |
+| Observatory | Active health probing (`observatory` & `burstObservatory`) feeding live RTT & up/down state into balancers, `/api/v1/observatory`, and Prometheus |
 | Sniffing & DNS | TLS SNI, HTTP `Host`, and **BitTorrent** detection; built-in **DNS** (`hosts`, UDP RFC 1035, DoH, TTL cache, `UseIP`/`UseIPv4`/`UseIPv6`) |
-| Outbounds | `freedom` (`domainStrategy`, `redirect`, `sendThrough`), `blackhole`, `vless` (TCP+TLS relay chaining), `socks` (SOCKS5 with optional user/pass) |
-| Routing | `domainStrategy` (`AsIs`, **`IPIfNonMatch`**, **`IPOnDemand`**), `inboundTag`, `domain` (`full:`, `domain:`, `keyword:`, `regexp:`, `geosite:*`, `geosite:*@attr`, `ext:*`), `ip` (IP, CIDR, `geoip:*`, `ext:*`), `protocol` (`http`, `tls`, `bittorrent`), `port`, `network` |
-| Stats, Logs & Panel API | Atomic traffic counters, live online counts, async Xray-format **`log.access`** file, HTTP/2 **Xray gRPC `StatsService`** (`GetStats`, `QueryStats`, `GetSysStats`, `GetStatsOnline`), **Xray gRPC `HandlerService`** (`AlterInbound` Add/Remove VLESS, VMess & Trojan users, `GetInboundUsers`, `GetInboundUsersCount`), and REST `/api/v1/...` |
-| Policy & Ports | `policy.levels.0.{handshake, connIdle}`, port ranges (`"10000-10010"`, `"8443,9443"`) |
-| Deploy | [Dockerfile](Dockerfile) and hardened systemd unit [deploy/oxray.service](deploy/oxray.service) |
+| Policy & Limits | `policy.levels.<n>`: `handshake`, `connIdle`, **`maxConnections`**, **`maxIps`**, **`uplinkRateLimit`**, **`downlinkRateLimit`** (shared per-user token bucket), **`trafficQuota`**; `sockopt` (`tcpNoDelay`, `tcpKeepAliveInterval`, `tcpKeepAliveIdle`, `reusePort`); port ranges (`"10000-10010"`, `"8443,9443"`) |
+| API, Stats & Monitoring | Xray gRPC **`StatsService`** (`GetStats`, `QueryStats`, `GetSysStats`, `GetStatsOnline`, **`GetStatsOnlineIpList`**), Xray gRPC **`HandlerService`** (`AlterInbound` Add/Remove VLESS, VMess, Trojan & SS2022 EIH users, `GetInboundUsers`, `GetInboundUsersCount`), **Prometheus `/metrics`**, `/healthz`, async `log.access`, REST `/api/v1/...` (users, stats, online IPs, quota, observatory, **`POST /api/v1/reload`**) |
+| Hot Reload & Deploy | Zero-downtime `SIGHUP` / `POST /api/v1/reload` (TLS certs, routing rules, outbounds, balancers, DNS), [Dockerfile](Dockerfile), [deploy/oxray.service](deploy/oxray.service), one-line VPS installer [deploy/install.sh](deploy/install.sh), and GitHub Release CI |
 
-## Build & Usage
+## Quick Install (Linux VPS)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/huzgnm/oxray/main/deploy/install.sh | sudo bash
+```
+
+## Build & CLI Usage
 
 ```bash
 cargo build --release
@@ -30,17 +37,22 @@ cargo build --release
 ./target/release/oxray uuid                                  # generate a client UUID
 ./target/release/oxray x25519                                # generate an X25519 keypair for REALITY
 ./target/release/oxray ss2022-key -l 32                      # generate a Shadowsocks 2022 PSK
+./target/release/oxray wg-key                                # generate a WireGuard Curve25519 keypair
 ./target/release/oxray test -c config.example.json           # validate a config
-./target/release/oxray run -c config.json                    # start the node (send SIGHUP to reload TLS certs)
+./target/release/oxray run -c config.json                    # start the node (send SIGHUP for hot-reload)
+./target/release/oxray bench -m 32                           # run local throughput benchmark
 ./target/release/oxray api statsquery -s 127.0.0.1:10085     # query live traffic stats
 ```
 
-## Development
+## Development & Interop Testing
 
 ```bash
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+
+# Optional: cross-interop verification against an installed official `xray` binary
+bash scripts/interop_xray.sh
 ```
 
 ## License

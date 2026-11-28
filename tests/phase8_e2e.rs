@@ -254,7 +254,7 @@ async fn observatory_least_ping_failover_and_prometheus_metrics_e2e() {
     let (h_status, h_body) = http_request(api_addr, "GET", "/healthz").await;
     assert_eq!(h_status, 200);
     assert!(h_body.contains("\"status\":\"ok\""));
-    assert!(h_body.contains("\"version\":\"0.8.0\""));
+    assert!(h_body.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
 
     let (m_status, m_body) = http_request(api_addr, "GET", "/metrics").await;
     assert_eq!(m_status, 200);

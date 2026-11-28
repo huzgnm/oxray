@@ -174,7 +174,11 @@ impl Server {
         let hot_router = HotRouter::new(initial_router);
         let policy_has_limits = config.policy.as_ref().is_some_and(|p| {
             p.levels.values().any(|l| {
-                l.max_connections.is_some_and(|n| n > 0) || l.max_ips.is_some_and(|n| n > 0)
+                l.max_connections.is_some_and(|n| n > 0)
+                    || l.max_ips.is_some_and(|n| n > 0)
+                    || l.uplink_rate_limit.is_some_and(|n| n > 0)
+                    || l.downlink_rate_limit.is_some_and(|n| n > 0)
+                    || l.traffic_quota.is_some_and(|n| n > 0)
             })
         });
         let stats_enabled = config.stats.is_some() || config.api.is_some() || policy_has_limits;

@@ -317,11 +317,32 @@ impl VlessHandler {
                     stream.write_all(&[header.version, 0x00]).await?;
                     stream.flush().await?;
 
-                    let (up, down) =
-                        copy_bidirectional_idle(&mut stream, &mut remote, CONN_IDLE_TIMEOUT)
-                            .await?;
-                    if let Some(s) = &stats {
-                        s.record_traffic(&self.tag, Some(&client.email), outbound.tag(), up, down);
+                    let controls = stats
+                        .as_ref()
+                        .map(|s| s.session_controls(&client.email, client.level))
+                        .unwrap_or_default();
+                    let (up, down, recorded_live) =
+                        crate::net::ratelimit::copy_bidirectional_controlled(
+                            &mut stream,
+                            &mut remote,
+                            CONN_IDLE_TIMEOUT,
+                            &controls,
+                            stats.as_ref(),
+                            &self.tag,
+                            &client.email,
+                            outbound.tag(),
+                        )
+                        .await?;
+                    if !recorded_live {
+                        if let Some(s) = &stats {
+                            s.record_traffic(
+                                &self.tag,
+                                Some(&client.email),
+                                outbound.tag(),
+                                up,
+                                down,
+                            );
+                        }
                     }
                     tracing::debug!(
                         inbound = %self.tag,
