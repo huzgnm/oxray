@@ -331,7 +331,9 @@ impl VmessHandler {
                 let uplink = async {
                     while let Some(pkt) = reader_state.read_chunk(&mut client_read).await? {
                         activity.touch();
-                        counter.add_up(pkt.len() as u64);
+                        if !counter.pace_up(pkt.len()).await {
+                            return Ok(());
+                        }
                         sock.send(&pkt).await?;
                     }
                     Ok::<(), anyhow::Error>(())
@@ -345,7 +347,9 @@ impl VmessHandler {
                             Err(e) => return Err::<(), anyhow::Error>(e.into()),
                         };
                         activity.touch();
-                        counter.add_down(n as u64);
+                        if !counter.pace_down(n).await {
+                            return Ok(());
+                        }
                         writer_state
                             .write_chunk(&mut client_write, &buf[..n])
                             .await?;

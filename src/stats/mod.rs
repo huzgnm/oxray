@@ -7,12 +7,16 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Result};
 
 use crate::config::PolicyConfig;
+use crate::net::ratelimit::{SessionControls, TokenBucket};
 
-/// Per-level connection and unique-IP limits configured under `policy.levels.<level>`.
+/// Per-level connection, unique-IP, bandwidth, and traffic-quota limits under `policy.levels.<level>`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LevelLimit {
     pub max_connections: Option<usize>,
     pub max_ips: Option<usize>,
+    pub uplink_rate_limit: Option<u64>,
+    pub downlink_rate_limit: Option<u64>,
+    pub traffic_quota: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +40,15 @@ pub struct StatsRegistry {
     online: RwLock<HashMap<String, Arc<AtomicI64>>>,
     online_ips: OnlineIpMap,
     level_limits: HashMap<u32, LevelLimit>,
+    user_quotas: RwLock<HashMap<String, u64>>,
+    rate_limiters: RwLock<HashMap<(String, bool, u64), Arc<TokenBucket>>>,
+    /// Bytes per user since start, for quotas. Unlike the `user>>>` counters, panels never
+    /// reset these through `QueryStats(reset=true)`.
+    lifetime: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    /// Quota per user, readable by live connections (0 = none).
+    live_quotas: RwLock<HashMap<String, Arc<AtomicU64>>>,
+    /// Level last seen for each user, so traffic counters can apply that level's limits.
+    user_levels: RwLock<HashMap<String, u32>>,
     started_at: Instant,
 }
 
@@ -85,12 +98,23 @@ impl StatsRegistry {
                 if let Ok(lvl) = k.parse::<u32>() {
                     let max_connections = v.max_connections.filter(|&n| n > 0);
                     let max_ips = v.max_ips.filter(|&n| n > 0);
-                    if max_connections.is_some() || max_ips.is_some() {
+                    let uplink_rate_limit = v.uplink_rate_limit.filter(|&n| n > 0);
+                    let downlink_rate_limit = v.downlink_rate_limit.filter(|&n| n > 0);
+                    let traffic_quota = v.traffic_quota.filter(|&n| n > 0);
+                    if max_connections.is_some()
+                        || max_ips.is_some()
+                        || uplink_rate_limit.is_some()
+                        || downlink_rate_limit.is_some()
+                        || traffic_quota.is_some()
+                    {
                         level_limits.insert(
                             lvl,
                             LevelLimit {
                                 max_connections,
                                 max_ips,
+                                uplink_rate_limit,
+                                downlink_rate_limit,
+                                traffic_quota,
                             },
                         );
                     }
@@ -102,7 +126,125 @@ impl StatsRegistry {
             online: RwLock::new(HashMap::new()),
             online_ips: Arc::new(RwLock::new(HashMap::new())),
             level_limits,
+            user_quotas: RwLock::new(HashMap::new()),
+            rate_limiters: RwLock::new(HashMap::new()),
+            lifetime: RwLock::new(HashMap::new()),
+            live_quotas: RwLock::new(HashMap::new()),
+            user_levels: RwLock::new(HashMap::new()),
             started_at: Instant::now(),
+        }
+    }
+
+    pub fn set_user_quota(&self, email: &str, quota_bytes: Option<u64>) {
+        Self::shared_atomic(&self.live_quotas, email)
+            .store(quota_bytes.unwrap_or(0), Ordering::Relaxed);
+        if let Ok(mut guard) = self.user_quotas.write() {
+            match quota_bytes.filter(|&q| q > 0) {
+                Some(q) => {
+                    guard.insert(email.to_string(), q);
+                }
+                None => {
+                    guard.remove(email);
+                }
+            }
+        }
+    }
+
+    pub fn effective_quota(&self, email: &str, level: u32) -> Option<u64> {
+        if let Ok(guard) = self.user_quotas.read() {
+            if let Some(&q) = guard.get(email) {
+                return Some(q);
+            }
+        }
+        self.level_limits
+            .get(&level)
+            .or_else(|| self.level_limits.get(&0))
+            .and_then(|l| l.traffic_quota)
+    }
+
+    /// Bytes moved by `email` since start (never reset by `QueryStats`).
+    pub fn user_total_traffic(&self, email: &str) -> u64 {
+        self.lifetime
+            .read()
+            .ok()
+            .and_then(|m| m.get(email).map(|c| c.load(Ordering::Relaxed)))
+            .unwrap_or(0)
+    }
+
+    /// Starts a user's quota usage over (e.g. at the start of a billing period).
+    pub fn reset_user_usage(&self, email: &str) {
+        if let Ok(m) = self.lifetime.read() {
+            if let Some(c) = m.get(email) {
+                c.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn shared_atomic(map: &RwLock<HashMap<String, Arc<AtomicU64>>>, key: &str) -> Arc<AtomicU64> {
+        if let Ok(m) = map.read() {
+            if let Some(c) = m.get(key) {
+                return Arc::clone(c);
+            }
+        }
+        let mut m = map.write().expect("stats lock poisoned");
+        Arc::clone(
+            m.entry(key.to_string())
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        )
+    }
+
+    fn user_level(&self, email: &str) -> u32 {
+        self.user_levels
+            .read()
+            .ok()
+            .and_then(|m| m.get(email).copied())
+            .unwrap_or(0)
+    }
+
+    fn get_or_create_bucket(
+        &self,
+        email: &str,
+        is_downlink: bool,
+        rate_bps: u64,
+    ) -> Arc<TokenBucket> {
+        let key = (email.to_string(), is_downlink, rate_bps);
+        if let Ok(guard) = self.rate_limiters.read() {
+            if let Some(b) = guard.get(&key) {
+                return Arc::clone(b);
+            }
+        }
+        if let Ok(mut guard) = self.rate_limiters.write() {
+            return Arc::clone(
+                guard
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(TokenBucket::new(rate_bps))),
+            );
+        }
+        Arc::new(TokenBucket::new(rate_bps))
+    }
+
+    /// Returns shared per-user uplink/downlink rate limiters and traffic quota for a session.
+    pub fn session_controls(&self, email: &str, level: u32) -> SessionControls {
+        if email.is_empty() {
+            return SessionControls::default();
+        }
+        let limit = self
+            .level_limits
+            .get(&level)
+            .or_else(|| self.level_limits.get(&0))
+            .copied()
+            .unwrap_or_default();
+        let uplink_limiter = limit
+            .uplink_rate_limit
+            .map(|r| self.get_or_create_bucket(email, false, r));
+        let downlink_limiter = limit
+            .downlink_rate_limit
+            .map(|r| self.get_or_create_bucket(email, true, r));
+        let traffic_quota = self.effective_quota(email, level);
+        SessionControls {
+            uplink_limiter,
+            downlink_limiter,
+            traffic_quota,
         }
     }
 
@@ -153,6 +295,15 @@ impl StatsRegistry {
     ) -> Result<Option<OnlineGuard>> {
         if email.is_empty() {
             return Ok(None);
+        }
+        if let Ok(mut m) = self.user_levels.write() {
+            m.insert(email.to_string(), level);
+        }
+
+        if let Some(quota) = self.effective_quota(email, level) {
+            if self.user_total_traffic(email) >= quota {
+                bail!("user '{email}' has exhausted traffic quota ({quota} bytes)");
+            }
         }
 
         let limit = self
@@ -282,12 +433,27 @@ impl StatsRegistry {
             self.handle(format!("inbound>>>{inbound_tag}>>>traffic>>>downlink")),
             self.handle(format!("outbound>>>{outbound_tag}>>>traffic>>>downlink")),
         ];
+        let mut limits = None;
         if let Some(email) = user_email.filter(|e| !e.is_empty()) {
             up.push(self.handle(format!("user>>>{email}>>>traffic>>>uplink")));
             down.push(self.handle(format!("user>>>{email}>>>traffic>>>downlink")));
+            let level = self.user_level(email);
+            let controls = self.session_controls(email, level);
+            let quota = Self::shared_atomic(&self.live_quotas, email);
+            if quota.load(Ordering::Relaxed) == 0 {
+                if let Some(q) = controls.traffic_quota {
+                    quota.store(q, Ordering::Relaxed);
+                }
+            }
+            limits = Some(UserLimits {
+                lifetime: Self::shared_atomic(&self.lifetime, email),
+                quota,
+                up_bucket: controls.uplink_limiter,
+                down_bucket: controls.downlink_limiter,
+            });
         }
         TrafficCounter {
-            inner: Some(Arc::new(CounterSet { up, down })),
+            inner: Some(Arc::new(CounterSet { up, down, limits })),
         }
     }
 
@@ -462,12 +628,24 @@ fn prom_escape(s: &str) -> String {
 }
 
 #[derive(Debug)]
+struct UserLimits {
+    lifetime: Arc<AtomicU64>,
+    quota: Arc<AtomicU64>,
+    up_bucket: Option<Arc<TokenBucket>>,
+    down_bucket: Option<Arc<TokenBucket>>,
+}
+
+#[derive(Debug)]
 struct CounterSet {
     up: Vec<Arc<AtomicU64>>,
     down: Vec<Arc<AtomicU64>>,
+    limits: Option<UserLimits>,
 }
 
 /// Cheap handle to the counters of one connection; the default value counts nothing.
+///
+/// It also carries the user's bandwidth limits and quota, so every relay path that counts
+/// bytes (TCP, Vision, Mux, UDP) is limited the same way.
 #[derive(Debug, Clone, Default)]
 pub struct TrafficCounter {
     inner: Option<Arc<CounterSet>>,
@@ -486,10 +664,17 @@ impl TrafficCounter {
             .unwrap_or_default()
     }
 
+    fn limits(&self) -> Option<&UserLimits> {
+        self.inner.as_ref().and_then(|s| s.limits.as_ref())
+    }
+
     pub fn add_up(&self, n: u64) {
         if let Some(set) = &self.inner {
             for c in &set.up {
                 c.fetch_add(n, Ordering::Relaxed);
+            }
+            if let Some(l) = &set.limits {
+                l.lifetime.fetch_add(n, Ordering::Relaxed);
             }
         }
     }
@@ -499,21 +684,114 @@ impl TrafficCounter {
             for c in &set.down {
                 c.fetch_add(n, Ordering::Relaxed);
             }
+            if let Some(l) = &set.limits {
+                l.lifetime.fetch_add(n, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// True once the user's traffic quota is used up.
+    pub fn quota_exhausted(&self) -> bool {
+        self.limits().is_some_and(|l| {
+            let q = l.quota.load(Ordering::Relaxed);
+            q > 0 && l.lifetime.load(Ordering::Relaxed) >= q
+        })
+    }
+
+    /// Pause owed after moving `n` bytes up (`Duration::ZERO` without a limit).
+    pub fn up_delay(&self, n: usize) -> std::time::Duration {
+        self.limits()
+            .and_then(|l| l.up_bucket.as_ref())
+            .map(|b| b.consume(n))
+            .unwrap_or_default()
+    }
+
+    /// Pause owed after moving `n` bytes down.
+    pub fn down_delay(&self, n: usize) -> std::time::Duration {
+        self.limits()
+            .and_then(|l| l.down_bucket.as_ref())
+            .map(|b| b.consume(n))
+            .unwrap_or_default()
+    }
+
+    /// Counts `n` uplink bytes of a datagram and waits out the rate limit.
+    /// Returns false when the quota is used up and the datagram must be dropped.
+    pub async fn pace_up(&self, n: usize) -> bool {
+        if self.quota_exhausted() {
+            return false;
+        }
+        self.add_up(n as u64);
+        let wait = self.up_delay(n);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        true
+    }
+
+    /// Downlink counterpart of [`pace_up`](Self::pace_up).
+    pub async fn pace_down(&self, n: usize) -> bool {
+        if self.quota_exhausted() {
+            return false;
+        }
+        self.add_down(n as u64);
+        let wait = self.down_delay(n);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        true
     }
 }
 
+fn quota_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "user traffic quota exhausted",
+    )
+}
+
 /// Wraps the outbound side of a relay: bytes written are uplink, bytes read are downlink.
+/// Applies the user's bandwidth limits and closes the connection when the quota runs out.
 pub struct CountingStream<S> {
     inner: S,
     counter: TrafficCounter,
+    read_pause: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    write_pause: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<S> CountingStream<S> {
     pub fn new(inner: S, counter: TrafficCounter) -> Self {
-        Self { inner, counter }
+        Self {
+            inner,
+            counter,
+            read_pause: None,
+            write_pause: None,
+        }
     }
 }
+
+fn poll_pause(
+    pause: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<()> {
+    if let Some(p) = pause {
+        if p.as_mut().poll(cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        *pause = None;
+    }
+    std::task::Poll::Ready(())
+}
+
+fn set_pause(
+    pause: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    wait: std::time::Duration,
+) {
+    if !wait.is_zero() {
+        *pause = Some(Box::pin(tokio::time::sleep(wait)));
+    }
+}
+
+use std::future::Future as _;
 
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingStream<S> {
     fn poll_read(
@@ -522,10 +800,19 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingStream<S>
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        if poll_pause(&mut this.read_pause, cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        if this.counter.quota_exhausted() {
+            return std::task::Poll::Ready(Err(quota_error()));
+        }
         let before = buf.filled().len();
         let res = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
         if res.is_ready() {
-            this.counter.add_down((buf.filled().len() - before) as u64);
+            let n = buf.filled().len() - before;
+            this.counter.add_down(n as u64);
+            let wait = this.counter.down_delay(n);
+            set_pause(&mut this.read_pause, wait);
         }
         res
     }
@@ -538,9 +825,17 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        if poll_pause(&mut this.write_pause, cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        if this.counter.quota_exhausted() {
+            return std::task::Poll::Ready(Err(quota_error()));
+        }
         let res = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
         if let std::task::Poll::Ready(Ok(n)) = res {
             this.counter.add_up(n as u64);
+            let wait = this.counter.up_delay(n);
+            set_pause(&mut this.write_pause, wait);
         }
         res
     }
@@ -638,5 +933,53 @@ mod tests {
         assert!(stats
             .try_track_online_with_ip("bob@oxray.dev", 0, ip2)
             .is_ok());
+    }
+    #[tokio::test]
+    async fn shared_counter_layer_applies_rate_limit_and_quota() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut levels = HashMap::new();
+        levels.insert(
+            "0".to_string(),
+            PolicyLevel {
+                downlink_rate_limit: Some(64 * 1024),
+                traffic_quota: Some(200 * 1024),
+                ..Default::default()
+            },
+        );
+        let policy = crate::config::PolicyConfig { levels };
+        let stats = Arc::new(StatsRegistry::with_policy(Some(&policy)));
+        // Every relay path (TCP, Vision, Mux, UDP) builds its counter through `traffic`.
+        let counter = stats.traffic("in", Some("u@t"), "out");
+
+        let (mut remote, remote_side) = tokio::io::duplex(1 << 20);
+        let mut wrapped = CountingStream::new(remote_side, counter.clone());
+        remote.write_all(&vec![7u8; 160 * 1024]).await.unwrap();
+        let start = std::time::Instant::now();
+        // Relays read in chunks; the pause owed by one chunk delays the next.
+        let mut chunk = vec![0u8; 16 * 1024];
+        for _ in 0..10 {
+            wrapped.read_exact(&mut chunk).await.unwrap();
+        }
+        // 160 KiB at 64 KiB/s with a 16 KiB burst: about 2 s.
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(1800),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // Panels reset `user>>>` counters; quota usage must survive that.
+        stats.query("user>>>", true);
+        assert_eq!(stats.user_total_traffic("u@t"), 160 * 1024);
+        remote.write_all(&vec![7u8; 64 * 1024]).await.unwrap();
+        let mut rest = vec![0u8; 64 * 1024];
+        let mut read = 0;
+        let err = loop {
+            match wrapped.read(&mut rest[read..]).await {
+                Ok(n) => read += n,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(counter.quota_exhausted());
     }
 }

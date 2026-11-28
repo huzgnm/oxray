@@ -1,12 +1,12 @@
 # oxray
 
-A VPN/proxy server node written in Rust that reads Xray-core `config.json` files and speaks the same wire protocols, so existing clients (Xray, v2rayN, v2rayNG, Shadowrocket, sing-box, Clash Meta) connect without changes.
+A high-performance Xray-core compatible VPN/proxy server node written in pure Rust. `oxray` reads standard Xray `config.json` files (including JSONC comments) and speaks the same wire protocols, so existing clients (Xray, v2rayN, v2rayNG, Shadowrocket, sing-box, Clash Meta) and panels (3x-ui, Marzban, XrayR) connect out of the box.
 
-The goal is a single static binary with predictable memory use and no garbage-collector pauses, aimed at running many users per node behind panels such as 3x-ui, Marzban and XrayR.
+The goal is a single zero-C-dependency binary with predictable low memory usage and no garbage-collector pauses, built for multi-user VPS nodes and relay clusters.
 
 > Status: early development. Tested locally against the official Xray-core 26.11.9 client (chrome fingerprint): REALITY + Vision, TLS + Vision, WebSocket, gRPC (including multi mode), HTTPUpgrade (including early data), XHTTP (`auto`, `packet-up`, `stream-up`, `stream-one`), VMess AEAD (every `security` value, TCP and UDP), Trojan, Shadowsocks 2022 TCP and UDP single- and multi-user, `chacha20-poly1305` TCP, UDP over XUDP, TCP over Mux, fallbacks, chaining through VLESS + TLS, SOCKS5 or HTTP upstreams and through Trojan, Shadowsocks 2022 (single- and multi-user) and VMess outbounds to real Xray servers, and the WireGuard outbound against Xray's WireGuard inbound (TCP, UDP over XUDP, transfers across the 2-minute rekey), including 32 MB transfers and parallel connections. Users can be added and removed through the official `xray api` tool, and per-user stats are live over gRPC. It has not been load-tested on real networks, tried with sing-box or other clients, or audited, so do not rely on it for production traffic yet.
 
-## What works today
+## Feature Matrix
 
 | Area | Supported |
 | --- | --- |
@@ -24,10 +24,10 @@ The goal is a single static binary with predictable memory use and no garbage-co
 | Routing | balancers via `balancerTag` (`random`, `roundRobin`, `leastPing` with `observatory` probes and failover; `leastLoad` currently behaves like `leastPing`); `domainStrategy` (`AsIs`, `IPIfNonMatch`, `IPOnDemand`), `inboundTag`, `domain` (plain, `full:`, `domain:`, `keyword:`, `regexp:`, `geosite:*`, `geosite:*@attr`, `ext:`), `ip` (IP, CIDR, `geoip:*`, `ext:`), `protocol` (`http`, `tls`, `bittorrent`), `port`, `network`. Rules are compiled to hash sets and sorted ranges: a decision takes well under a microsecond even with `geosite:cn` and `geoip:cn` |
 | Logs, stats and API | `log.access` in Xray's format; Xray counter names (`user>>>email>>>traffic>>>uplink`, ...), counted live as bytes flow, online counts; gRPC `StatsService` (`GetStats`, `QueryStats`, `GetSysStats`, `GetStatsOnline`) and `HandlerService` (`AlterInbound` add/remove for VLESS, Trojan, Shadowsocks 2022, `GetInboundUsers`, `GetInboundUsersCount`); REST `/api/v1/...` |
 | Operations | Prometheus `/metrics` and `/healthz` on the API port; reload with `SIGHUP` or `POST /api/v1/reload`: routing, outbounds, DNS, TLS certificates and inbound users apply live, while added, removed or reshaped inbounds are reported under `restart_required` |
-| Limits | `policy.levels.<n>.maxConnections` and `maxIps` per user (an oxray extension; Xray-core has no such fields), online IP lists over gRPC |
+| Limits | Per user under `policy.levels.<n>` (oxray extensions; Xray-core has no such fields): `maxConnections`, `maxIps`, `uplinkRateLimit` / `downlinkRateLimit` in bytes per second (one token bucket per user, shared by all of the user's connections) and `trafficQuota` in bytes. They apply to every path: TCP, Vision, Mux/XUDP, UDP, VMess and Shadowsocks 2022. Quota usage is a separate running total that panels resetting counters with `QueryStats` do not clear; `POST /api/v1/users/{email}/quota` with `{"quotaBytes": n, "resetUsage": true}` changes the quota and starts usage over. Online IP lists over gRPC |
 | Timeouts and ports | `policy.levels.0.handshake` / `connIdle` (defaults 4s handshake, 300s TCP idle, 60s UDP idle); `sockopt` (`tcpNoDelay`, keep-alive, `reusePort`); port ranges (`"10000-10010"`, `"8443,9443"`) |
 | Config | JSON with `//`, `/* */` and `#` comments |
-| Deploy | [Dockerfile](Dockerfile), systemd unit [deploy/oxray.service](deploy/oxray.service) |
+| Deploy | [Dockerfile](Dockerfile), systemd unit [deploy/oxray.service](deploy/oxray.service), installer [deploy/install.sh](deploy/install.sh), release builds for Linux (x86_64 glibc and musl, aarch64) and macOS (arm64) with `SHA256SUMS.txt` |
 
 Anything oxray cannot handle yet is rejected by `oxray test` with a clear error instead of being silently ignored.
 
@@ -38,6 +38,14 @@ Anything oxray cannot handle yet is rejected by `oxray test` with a clear error 
 - VMess `AuthenticatedLength` option and legacy (non-AEAD, `alterId` > 0) VMess; Shadowsocks 2022 UDP and multi-user for `2022-blake3-chacha20-poly1305`
 - XUDP session reuse across connections (global ID is read but not used)
 - DNS over TLS and DNS routing rules; `IPIfNonMatch` is applied to TCP connections, not per UDP packet; UDP through proxy outbounds (`vless`, `trojan`, `shadowsocks`, `vmess`, `socks`, `http`); inbound changes other than users need a restart
+
+## Install on a Linux VPS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/huzgnm/oxray/main/deploy/install.sh | sudo bash
+```
+
+The installer downloads the latest release, checks it against the release's `SHA256SUMS.txt`, creates an `oxray` system user and a systemd service, and on first install writes a VLESS + REALITY + Vision config to `/etc/oxray/config.json` (readable by root and the service only). The client link is printed at the end and saved to `/etc/oxray/client-link.txt`. `OXRAY_VERSION`, `OXRAY_SNI` and `OXRAY_PORT` override the release tag, the REALITY target site (default `www.microsoft.com`) and the port (default 443). Read the script before piping it to a root shell.
 
 ## Build
 
@@ -55,8 +63,9 @@ The binary is written to `target/release/oxray`.
 oxray uuid                                  # generate a client UUID
 oxray x25519                                # generate an X25519 keypair for REALITY
 oxray ss2022-key -l 32                      # generate a Shadowsocks 2022 key (16 or 32 bytes)
+oxray wg-key                                # generate a WireGuard keypair
 oxray test -c config.json                   # validate a config without binding ports
-oxray run -c config.json                    # start the node (SIGHUP reloads TLS certificates)
+oxray run -c config.json                    # start the node (SIGHUP reloads the config)
 oxray api statsquery -s 127.0.0.1:10085     # query live traffic stats
 oxray version
 ```
@@ -76,6 +85,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
+[scripts/interop_xray.sh](scripts/interop_xray.sh) runs the official `xray` client against a local oxray node for each protocol and checks that traffic passes; it needs an `xray` binary on `PATH`.
+
 Integration tests start a real node and drive it like a client would:
 
 - `tests/vless_tls_e2e.rs`: TLS, TCP and UDP relay, fallback, blackhole routing
@@ -86,6 +97,7 @@ Integration tests start a real node and drive it like a client would:
 - `tests/phase8_e2e.rs`: Trojan, Shadowsocks 2022 and VMess outbounds, observatory `leastPing` failover, Prometheus metrics, reload including user sync and restart reporting
 - `tests/phase7_e2e.rs`: WireGuard outbound against a mock WARP peer (TCP, UDP, XUDP), Shadowsocks 2022 multi-user cross-checked with an independent client encoder, connection and IP limits, balancers, HTTP outbound
 - `tests/phase6_e2e.rs`: VMess AEAD including the options real clients send, AuthID replay, access log, DNS `IPIfNonMatch`, TLS hot reload
+- `tests/phase9_e2e.rs`: per-user rate limit and traffic quota, including a panel resetting counters and `resetUsage`
 - `tests/phase5_e2e.rs` and `tests/phase5_fixes_e2e.rs`: XHTTP (including POST-before-GET and stream-up), Mux, chaining through VLESS + TLS and SOCKS5, Shadowsocks 2022 chacha20 and UDP with replay rejection
 
 ## Roadmap

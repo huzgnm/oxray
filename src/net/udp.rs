@@ -98,7 +98,9 @@ impl UdpNat {
                     },
                 };
                 self.activity.touch();
-                self.counter.add_up(data.len() as u64);
+                if !self.counter.pace_up(data.len()).await {
+                    return;
+                }
                 if let Err(e) = socket.send_to(data, target).await {
                     tracing::debug!(%target, error = %e, "UDP send failed");
                 }
@@ -142,7 +144,9 @@ impl UdpNat {
                     }
                 };
                 self.activity.touch();
-                self.counter.add_up(data.len() as u64);
+                if !self.counter.pace_up(data.len()).await {
+                    return;
+                }
                 if let Err(e) = socket.send_to(data, target).await {
                     tracing::debug!(%target, error = %e, "WireGuard UDP send failed");
                 }
@@ -221,7 +225,10 @@ impl UdpNat {
                 buf[..n].copy_from_slice(&buf6[..n]);
             }
             self.activity.touch();
-            self.counter.add_down(n as u64);
+            if !self.counter.pace_down(n).await {
+                // Quota used up: end the association.
+                return None;
+            }
             return Some((n, socket_dest(from)));
         }
     }

@@ -233,6 +233,24 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
                 }),
             )
         }
+        (Method::GET, p) if p.starts_with("/api/v1/users/") && p.ends_with("/quota") => {
+            let email = &p["/api/v1/users/".len()..p.len() - "/quota".len()];
+            let used = ctx.stats.user_total_traffic(email);
+            let limit = ctx.stats.effective_quota(email, 0);
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "email": email,
+                    "usedBytes": used,
+                    "quotaBytes": limit,
+                    "exceeded": limit.is_some_and(|q| used >= q),
+                }),
+            )
+        }
+        (Method::POST, p) if p.starts_with("/api/v1/users/") && p.ends_with("/quota") => {
+            let email = &p["/api/v1/users/".len()..p.len() - "/quota".len()];
+            handle_set_quota(req, email, &ctx).await
+        }
         (Method::GET, p) if p.starts_with("/api/v1/stats/online-ips/") => {
             let email = &p["/api/v1/stats/online-ips/".len()..];
             let ips: serde_json::Map<String, serde_json::Value> = ctx
@@ -295,6 +313,53 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
 struct StatJson {
     name: String,
     value: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetQuotaRequest {
+    quota_bytes: Option<u64>,
+    /// Start usage over (e.g. a new billing period).
+    #[serde(default)]
+    reset_usage: bool,
+}
+
+async fn handle_set_quota(
+    req: Request<Incoming>,
+    email: &str,
+    ctx: &ApiContext,
+) -> Response<ApiBody> {
+    let body_bytes = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": format!("failed to read body: {e}") }),
+            );
+        }
+    };
+    let payload: SetQuotaRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": format!("invalid JSON: {e}") }),
+            );
+        }
+    };
+    ctx.stats.set_user_quota(email, payload.quota_bytes);
+    if payload.reset_usage {
+        ctx.stats.reset_user_usage(email);
+    }
+    json_response(
+        StatusCode::OK,
+        &serde_json::json!({
+            "status": "updated",
+            "email": email,
+            "quotaBytes": ctx.stats.effective_quota(email, 0),
+            "usedBytes": ctx.stats.user_total_traffic(email),
+        }),
+    )
 }
 
 #[derive(Deserialize)]

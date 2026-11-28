@@ -672,9 +672,11 @@ where
             }
             client_read.read_exact(&mut buf[..pkt_len]).await?;
             activity.touch();
+            if !counter.pace_up(pkt_len).await {
+                return Ok(());
+            }
             udp_socket.send(&buf[..pkt_len]).await?;
             up_bytes.fetch_add(pkt_len as u64, Ordering::Relaxed);
-            counter.add_up(pkt_len as u64);
         }
     };
 
@@ -689,6 +691,9 @@ where
                 Err(e) => return Err(e),
             };
             activity.touch();
+            if !counter.pace_down(n).await {
+                return Ok(());
+            }
             frame.clear();
             if !header_sent {
                 frame.extend_from_slice(&[version, 0x00]);
@@ -699,7 +704,6 @@ where
             client_write.write_all(&frame).await?;
             client_write.flush().await?;
             down_bytes.fetch_add(n as u64, Ordering::Relaxed);
-            counter.add_down(n as u64);
         }
     };
 
