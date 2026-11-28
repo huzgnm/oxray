@@ -281,11 +281,48 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     R: AsyncRead + AsyncWrite + Unpin,
 {
+    let (up, down, _) = relay_vless_vision_controlled(
+        client,
+        remote,
+        uuid,
+        vless_version,
+        &crate::net::ratelimit::SessionControls::default(),
+        None,
+        "",
+        "",
+        "",
+    )
+    .await?;
+    Ok((up, down))
+}
+
+/// Runs an XTLS-Vision relay with optional per-user bandwidth rate limiting and live quota enforcement.
+#[allow(clippy::too_many_arguments)]
+pub async fn relay_vless_vision_controlled<C, R>(
+    client: C,
+    remote: R,
+    uuid: [u8; 16],
+    vless_version: u8,
+    controls: &crate::net::ratelimit::SessionControls,
+    stats: Option<&std::sync::Arc<crate::stats::StatsRegistry>>,
+    inbound_tag: &str,
+    user_email: &str,
+    outbound_tag: &str,
+) -> Result<(u64, u64, bool)>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    R: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut remote_read, mut remote_write) = tokio::io::split(remote);
 
     let mut unpadder = VisionUnpadder::new(uuid);
     let mut padder = VisionPadder::new(uuid, vless_version);
+
+    let live_stats = controls.is_active() && stats.is_some();
+    let up_lim = controls.uplink_limiter.clone();
+    let down_lim = controls.downlink_limiter.clone();
+    let quota = controls.traffic_quota;
 
     let c2r = async {
         let mut total = 0u64;
@@ -297,6 +334,19 @@ where
             if n == 0 {
                 let _ = remote_write.shutdown().await;
                 break;
+            }
+            if let Some(ref lim) = up_lim {
+                lim.acquire(n).await;
+            }
+            if live_stats {
+                if let Some(s) = stats {
+                    s.record_traffic(inbound_tag, Some(user_email), outbound_tag, n as u64, 0);
+                    if let Some(limit) = quota {
+                        if s.user_total_traffic(user_email) > limit {
+                            bail!("user '{user_email}' exceeded traffic quota ({limit} bytes)");
+                        }
+                    }
+                }
             }
             remote_write.write_all(&payload).await?;
             remote_write.flush().await?;
@@ -314,6 +364,19 @@ where
                 let _ = client_write.shutdown().await;
                 break;
             }
+            if let Some(ref lim) = down_lim {
+                lim.acquire(n).await;
+            }
+            if live_stats {
+                if let Some(s) = stats {
+                    s.record_traffic(inbound_tag, Some(user_email), outbound_tag, 0, n as u64);
+                    if let Some(limit) = quota {
+                        if s.user_total_traffic(user_email) > limit {
+                            bail!("user '{user_email}' exceeded traffic quota ({limit} bytes)");
+                        }
+                    }
+                }
+            }
             padder.write_payload(&mut client_write, &buf[..n]).await?;
             total += n as u64;
         }
@@ -321,7 +384,7 @@ where
     };
 
     let (up, down) = tokio::try_join!(c2r, r2c)?;
-    Ok((up, down))
+    Ok((up, down, live_stats))
 }
 
 #[cfg(test)]

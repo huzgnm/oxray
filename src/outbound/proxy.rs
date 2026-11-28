@@ -1,7 +1,9 @@
 //! Outbound proxy chaining: SOCKS5 (RFC 1928 / RFC 1929) and VLESS (TCP + optional TLS)
 //! so an `oxray` node can act as a transit / relay server forwarding traffic to upstream nodes.
 
+use std::collections::HashMap;
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -9,6 +11,7 @@ use std::task::{Context, Poll};
 use anyhow::{anyhow, bail, Context as _, Result};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use http::header::{HeaderName, HeaderValue};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
@@ -16,8 +19,10 @@ use rustls::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use uuid::Uuid;
 
 use crate::config::{
@@ -30,15 +35,22 @@ use crate::protocol::shadowsocks::{spawn_ss2022_client_bridge, Ss2022Cipher};
 use crate::protocol::trojan::{encode_socks5_addr, encode_trojan_request, TrojanCommand};
 use crate::protocol::vless::{encode_request_header, VlessCommand};
 use crate::protocol::vmess::spawn_vmess_client_bridge;
+use crate::transport::reality::{connect_reality, RealityClientConfig};
 use crate::transport::tls::ensure_crypto_provider;
+use crate::transport::ws::WsStream;
 
-/// Unified outbound TCP stream supporting direct TCP, TLS-wrapped relays, SOCKS5/HTTP,
-/// Trojan, Shadowsocks 2022, VMess AEAD, and WireGuard.
+/// Unified outbound TCP stream supporting direct TCP, TLS, WebSocket, REALITY,
+/// VLESS, Trojan, Shadowsocks 2022, VMess AEAD, SOCKS5, HTTP, and WireGuard.
 pub enum OutboundStream {
     Direct(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
+    WsPlain(Box<WsStream<TcpStream>>),
+    WsTls(Box<WsStream<TlsStream<TcpStream>>>),
     VlessPlain(VlessClientStream<TcpStream>),
     VlessTls(Box<VlessClientStream<TlsStream<TcpStream>>>),
+    VlessWsPlain(Box<VlessClientStream<WsStream<TcpStream>>>),
+    VlessWsTls(Box<VlessClientStream<WsStream<TlsStream<TcpStream>>>>),
+    VlessDuplex(VlessClientStream<tokio::io::DuplexStream>),
     WireGuard(WgTcpStream),
     Duplex(tokio::io::DuplexStream),
 }
@@ -52,8 +64,13 @@ impl AsyncRead for OutboundStream {
         match self.get_mut() {
             OutboundStream::Direct(s) => Pin::new(s).poll_read(cx, buf),
             OutboundStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::WsPlain(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::WsTls(s) => Pin::new(s).poll_read(cx, buf),
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_read(cx, buf),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::VlessWsPlain(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::VlessWsTls(s) => Pin::new(s).poll_read(cx, buf),
+            OutboundStream::VlessDuplex(s) => Pin::new(s).poll_read(cx, buf),
             OutboundStream::WireGuard(s) => Pin::new(s).poll_read(cx, buf),
             OutboundStream::Duplex(s) => Pin::new(s).poll_read(cx, buf),
         }
@@ -69,8 +86,13 @@ impl AsyncWrite for OutboundStream {
         match self.get_mut() {
             OutboundStream::Direct(s) => Pin::new(s).poll_write(cx, buf),
             OutboundStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::WsPlain(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::WsTls(s) => Pin::new(s).poll_write(cx, buf),
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_write(cx, buf),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::VlessWsPlain(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::VlessWsTls(s) => Pin::new(s).poll_write(cx, buf),
+            OutboundStream::VlessDuplex(s) => Pin::new(s).poll_write(cx, buf),
             OutboundStream::WireGuard(s) => Pin::new(s).poll_write(cx, buf),
             OutboundStream::Duplex(s) => Pin::new(s).poll_write(cx, buf),
         }
@@ -80,8 +102,13 @@ impl AsyncWrite for OutboundStream {
         match self.get_mut() {
             OutboundStream::Direct(s) => Pin::new(s).poll_flush(cx),
             OutboundStream::Tls(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::WsPlain(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::WsTls(s) => Pin::new(s).poll_flush(cx),
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_flush(cx),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::VlessWsPlain(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::VlessWsTls(s) => Pin::new(s).poll_flush(cx),
+            OutboundStream::VlessDuplex(s) => Pin::new(s).poll_flush(cx),
             OutboundStream::WireGuard(s) => Pin::new(s).poll_flush(cx),
             OutboundStream::Duplex(s) => Pin::new(s).poll_flush(cx),
         }
@@ -91,11 +118,115 @@ impl AsyncWrite for OutboundStream {
         match self.get_mut() {
             OutboundStream::Direct(s) => Pin::new(s).poll_shutdown(cx),
             OutboundStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::WsPlain(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::WsTls(s) => Pin::new(s).poll_shutdown(cx),
             OutboundStream::VlessPlain(s) => Pin::new(s).poll_shutdown(cx),
             OutboundStream::VlessTls(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::VlessWsPlain(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::VlessWsTls(s) => Pin::new(s).poll_shutdown(cx),
+            OutboundStream::VlessDuplex(s) => Pin::new(s).poll_shutdown(cx),
             OutboundStream::WireGuard(s) => Pin::new(s).poll_shutdown(cx),
             OutboundStream::Duplex(s) => Pin::new(s).poll_shutdown(cx),
         }
+    }
+}
+
+/// Async UDP socket backed by an upstream VLESS UDP or Trojan UDP proxy tunnel.
+pub struct TunnelUdpSocket {
+    tx: mpsc::Sender<Vec<u8>>,
+    rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+}
+
+impl TunnelUdpSocket {
+    pub async fn send(&self, data: &[u8]) -> io::Result<usize> {
+        self.tx
+            .send(data.to_vec())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tunneled UDP closed"))?;
+        Ok(data.len())
+    }
+
+    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut rx = self.rx.lock().await;
+        match rx.recv().await {
+            Some(pkt) => {
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok(n)
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "tunneled UDP closed",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WsClientConfig {
+    pub path: String,
+    pub host: String,
+    pub headers: HashMap<String, String>,
+}
+
+impl WsClientConfig {
+    fn from_stream_settings(default_host: &str, ss: Option<&StreamSettings>) -> Option<Self> {
+        let ss = ss?;
+        let net = ss.network.as_deref().unwrap_or("tcp").to_ascii_lowercase();
+        if net != "ws" && net != "websocket" {
+            return None;
+        }
+        let ws = ss.ws_settings.as_ref();
+        let path = ws
+            .and_then(|w| w.path.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/".to_string());
+        let host = ws
+            .and_then(|w| w.host.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ws.and_then(|w| {
+                    w.headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
+                        .map(|(_, v)| v.clone())
+                })
+            })
+            .unwrap_or_else(|| default_host.to_string());
+        let headers = ws.map(|w| w.headers.clone()).unwrap_or_default();
+        Some(Self {
+            path,
+            host,
+            headers,
+        })
+    }
+
+    async fn upgrade<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        &self,
+        stream: S,
+    ) -> Result<WsStream<S>> {
+        let path = if self.path.starts_with('/') {
+            self.path.clone()
+        } else {
+            format!("/{}", self.path)
+        };
+        let uri = format!("ws://{}{}", self.host, path);
+        let mut req = uri
+            .as_str()
+            .into_client_request()
+            .map_err(|e| anyhow!("invalid WebSocket outbound request URI '{uri}': {e}"))?;
+        for (k, v) in &self.headers {
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                req.headers_mut().insert(hn, hv);
+            }
+        }
+        let (ws, _) = tokio_tungstenite::client_async(req, stream)
+            .await
+            .map_err(|e| anyhow!("outbound WebSocket handshake failed: {e}"))?;
+        Ok(WsStream::new(ws, Vec::new()))
     }
 }
 
@@ -310,7 +441,7 @@ impl SocksOutbound {
     }
 }
 
-// ---------- VLESS Outbound (Relay / Transit Node Chaining) ----------
+// ---------- VLESS Outbound (TCP/TLS/WS/REALITY + UDP Relay) ----------
 
 #[derive(Clone)]
 pub struct VlessOutbound {
@@ -319,6 +450,8 @@ pub struct VlessOutbound {
     pub server_port: u16,
     pub uuid: Uuid,
     pub tls: Option<(TlsConnector, String)>,
+    pub reality: Option<RealityClientConfig>,
+    pub ws: Option<WsClientConfig>,
 }
 
 impl std::fmt::Debug for VlessOutbound {
@@ -328,6 +461,8 @@ impl std::fmt::Debug for VlessOutbound {
             .field("server_addr", &self.server_addr)
             .field("server_port", &self.server_port)
             .field("tls", &self.tls.as_ref().map(|(_, sni)| sni))
+            .field("reality", &self.reality.is_some())
+            .field("ws", &self.ws.as_ref().map(|w| &w.path))
             .finish()
     }
 }
@@ -397,47 +532,25 @@ impl VlessOutbound {
             .ok_or_else(|| anyhow!("{tag}: vless outbound requires a user"))?;
         let uuid = Uuid::parse_str(&user.id)?;
 
-        let tls = if let Some(ss) = stream_settings {
+        let tls = build_optional_outbound_tls(&vnext.address, stream_settings)?;
+        let reality = if let Some(ss) = stream_settings {
             let sec = ss
                 .security
                 .as_deref()
                 .unwrap_or("none")
                 .to_ascii_lowercase();
-            if sec == "tls" {
-                ensure_crypto_provider();
-                let tls_cfg = ss.tls_settings.as_ref();
-                let sni = tls_cfg
-                    .and_then(|t| t.server_name.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| vnext.address.clone());
-                let allow_insecure = tls_cfg.is_some_and(|t| t.allow_insecure);
-
-                let mut client_cfg = if allow_insecure {
-                    ClientConfig::builder()
-                        .dangerous()
-                        .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
-                        .with_no_client_auth()
-                } else {
-                    let roots =
-                        RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                    ClientConfig::builder()
-                        .with_root_certificates(roots)
-                        .with_no_client_auth()
-                };
-
-                if let Some(t) = tls_cfg {
-                    if !t.alpn.is_empty() {
-                        client_cfg.alpn_protocols =
-                            t.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
-                    }
-                }
-                Some((TlsConnector::from(Arc::new(client_cfg)), sni))
+            if sec == "reality" {
+                let rcfg = ss.reality_settings.as_ref().ok_or_else(|| {
+                    anyhow!("{tag}: security is 'reality' but realitySettings is missing")
+                })?;
+                Some(RealityClientConfig::from_settings(&vnext.address, rcfg)?)
             } else {
                 None
             }
         } else {
             None
         };
+        let ws = WsClientConfig::from_stream_settings(&vnext.address, stream_settings);
 
         Ok(Self {
             tag,
@@ -445,10 +558,12 @@ impl VlessOutbound {
             server_port: vnext.port,
             uuid,
             tls,
+            reality,
+            ws,
         })
     }
 
-    pub async fn dial_tcp(&self, dest: &Destination) -> Result<OutboundStream> {
+    async fn connect_transport(&self) -> Result<OutboundStream> {
         let tcp = TcpStream::connect((self.server_addr.as_str(), self.server_port))
             .await
             .with_context(|| {
@@ -459,23 +574,113 @@ impl VlessOutbound {
             })?;
         let _ = tcp.set_nodelay(true);
 
-        let hdr = encode_request_header(&self.uuid, "", &VlessCommand::Tcp(dest.clone()))?;
+        if let Some(ref rcfg) = self.reality {
+            let stream = connect_reality(tcp, rcfg).await?;
+            return Ok(OutboundStream::Duplex(stream));
+        }
 
         if let Some((ref connector, ref sni_str)) = self.tls {
             let sni = ServerName::try_from(sni_str.clone())
                 .map_err(|_| anyhow!("{}: invalid TLS serverName '{sni_str}'", self.tag))?;
-            let mut tls_stream = connector.connect(sni, tcp).await?;
-            tls_stream.write_all(&hdr).await?;
-            tls_stream.flush().await?;
-            Ok(OutboundStream::VlessTls(Box::new(VlessClientStream::new(
-                tls_stream,
-            ))))
-        } else {
-            let mut tcp = tcp;
-            tcp.write_all(&hdr).await?;
-            tcp.flush().await?;
-            Ok(OutboundStream::VlessPlain(VlessClientStream::new(tcp)))
+            let tls_stream = connector.connect(sni, tcp).await?;
+            if let Some(ref ws_cfg) = self.ws {
+                let ws_stream = ws_cfg.upgrade(tls_stream).await?;
+                return Ok(OutboundStream::WsTls(Box::new(ws_stream)));
+            }
+            return Ok(OutboundStream::Tls(Box::new(tls_stream)));
         }
+
+        if let Some(ref ws_cfg) = self.ws {
+            let ws_stream = ws_cfg.upgrade(tcp).await?;
+            return Ok(OutboundStream::WsPlain(Box::new(ws_stream)));
+        }
+        Ok(OutboundStream::Direct(tcp))
+    }
+
+    pub async fn dial_tcp(&self, dest: &Destination) -> Result<OutboundStream> {
+        let hdr = encode_request_header(&self.uuid, "", &VlessCommand::Tcp(dest.clone()))?;
+        let mut transport = self.connect_transport().await?;
+        transport.write_all(&hdr).await?;
+        transport.flush().await?;
+
+        Ok(match transport {
+            OutboundStream::Direct(tcp) => OutboundStream::VlessPlain(VlessClientStream::new(tcp)),
+            OutboundStream::Tls(tls) => {
+                OutboundStream::VlessTls(Box::new(VlessClientStream::new(*tls)))
+            }
+            OutboundStream::WsPlain(ws) => {
+                OutboundStream::VlessWsPlain(Box::new(VlessClientStream::new(*ws)))
+            }
+            OutboundStream::WsTls(ws) => {
+                OutboundStream::VlessWsTls(Box::new(VlessClientStream::new(*ws)))
+            }
+            OutboundStream::Duplex(dup) => OutboundStream::VlessDuplex(VlessClientStream::new(dup)),
+            other => other,
+        })
+    }
+
+    pub async fn dial_udp(&self, dest: &Destination) -> Result<(TunnelUdpSocket, SocketAddr)> {
+        let hdr = encode_request_header(&self.uuid, "", &VlessCommand::Udp(dest.clone()))?;
+        let mut transport = self.connect_transport().await?;
+        transport.write_all(&hdr).await?;
+        transport.flush().await?;
+
+        let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (rx_tx, rx) = mpsc::channel::<Vec<u8>>(128);
+
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(transport);
+            let uplink = async move {
+                while let Some(pkt) = tx_rx.recv().await {
+                    if pkt.len() > u16::MAX as usize {
+                        continue;
+                    }
+                    let mut frame = Vec::with_capacity(2 + pkt.len());
+                    frame.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+                    frame.extend_from_slice(&pkt);
+                    if w.write_all(&frame).await.is_err() || w.flush().await.is_err() {
+                        break;
+                    }
+                }
+                let _ = w.shutdown().await;
+            };
+            let downlink = async move {
+                let mut vless_hdr = [0u8; 2];
+                if r.read_exact(&mut vless_hdr).await.is_err() {
+                    return;
+                }
+                let addons_len = vless_hdr[1] as usize;
+                if addons_len > 0 {
+                    let mut skip = vec![0u8; addons_len];
+                    if r.read_exact(&mut skip).await.is_err() {
+                        return;
+                    }
+                }
+                let mut len_buf = [0u8; 2];
+                while r.read_exact(&mut len_buf).await.is_ok() {
+                    let n = u16::from_be_bytes(len_buf) as usize;
+                    let mut pkt = vec![0u8; n];
+                    if r.read_exact(&mut pkt).await.is_err() {
+                        break;
+                    }
+                    if rx_tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(uplink, downlink);
+        });
+
+        let target = dest
+            .as_socket_addr()
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), dest.port));
+        Ok((
+            TunnelUdpSocket {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            },
+            target,
+        ))
     }
 }
 
@@ -635,7 +840,7 @@ fn build_optional_outbound_tls(
     Ok(Some((TlsConnector::from(Arc::new(client_cfg)), sni)))
 }
 
-// ---------- Trojan Outbound ----------
+// ---------- Trojan Outbound (TCP/TLS/WS + UDP Relay) ----------
 
 #[derive(Clone)]
 pub struct TrojanOutbound {
@@ -644,6 +849,7 @@ pub struct TrojanOutbound {
     pub server_port: u16,
     pub password: String,
     pub tls: Option<(TlsConnector, String)>,
+    pub ws: Option<WsClientConfig>,
 }
 
 impl std::fmt::Debug for TrojanOutbound {
@@ -653,6 +859,7 @@ impl std::fmt::Debug for TrojanOutbound {
             .field("server_addr", &self.server_addr)
             .field("server_port", &self.server_port)
             .field("tls", &self.tls.as_ref().map(|(_, sni)| sni))
+            .field("ws", &self.ws.as_ref().map(|w| &w.path))
             .finish()
     }
 }
@@ -669,16 +876,18 @@ impl TrojanOutbound {
             .next()
             .ok_or_else(|| anyhow!("{tag}: trojan outbound requires at least one server"))?;
         let tls = build_optional_outbound_tls(&srv.address, stream_settings)?;
+        let ws = WsClientConfig::from_stream_settings(&srv.address, stream_settings);
         Ok(Self {
             tag,
             server_addr: srv.address,
             server_port: srv.port,
             password: srv.password,
             tls,
+            ws,
         })
     }
 
-    pub async fn dial_tcp(&self, dest: &Destination) -> Result<OutboundStream> {
+    async fn connect_transport(&self) -> Result<OutboundStream> {
         let tcp = TcpStream::connect((self.server_addr.as_str(), self.server_port))
             .await
             .with_context(|| {
@@ -689,20 +898,112 @@ impl TrojanOutbound {
             })?;
         let _ = tcp.set_nodelay(true);
 
-        let hdr = encode_trojan_request(&self.password, &TrojanCommand::Tcp(dest.clone()));
         if let Some((ref connector, ref sni_str)) = self.tls {
             let sni = ServerName::try_from(sni_str.clone())
                 .map_err(|_| anyhow!("{}: invalid TLS serverName '{sni_str}'", self.tag))?;
-            let mut tls_stream = connector.connect(sni, tcp).await?;
-            tls_stream.write_all(&hdr).await?;
-            tls_stream.flush().await?;
-            Ok(OutboundStream::Tls(Box::new(tls_stream)))
-        } else {
-            let mut tcp = tcp;
-            tcp.write_all(&hdr).await?;
-            tcp.flush().await?;
-            Ok(OutboundStream::Direct(tcp))
+            let tls_stream = connector.connect(sni, tcp).await?;
+            if let Some(ref ws_cfg) = self.ws {
+                let ws_stream = ws_cfg.upgrade(tls_stream).await?;
+                return Ok(OutboundStream::WsTls(Box::new(ws_stream)));
+            }
+            return Ok(OutboundStream::Tls(Box::new(tls_stream)));
         }
+
+        if let Some(ref ws_cfg) = self.ws {
+            let ws_stream = ws_cfg.upgrade(tcp).await?;
+            return Ok(OutboundStream::WsPlain(Box::new(ws_stream)));
+        }
+        Ok(OutboundStream::Direct(tcp))
+    }
+
+    pub async fn dial_tcp(&self, dest: &Destination) -> Result<OutboundStream> {
+        let hdr = encode_trojan_request(&self.password, &TrojanCommand::Tcp(dest.clone()));
+        let mut transport = self.connect_transport().await?;
+        transport.write_all(&hdr).await?;
+        transport.flush().await?;
+        Ok(transport)
+    }
+
+    pub async fn dial_udp(&self, dest: &Destination) -> Result<(TunnelUdpSocket, SocketAddr)> {
+        let hdr = encode_trojan_request(&self.password, &TrojanCommand::Udp(dest.clone()));
+        let mut transport = self.connect_transport().await?;
+        transport.write_all(&hdr).await?;
+        transport.flush().await?;
+
+        let dest_addr_encoded = encode_socks5_addr(dest);
+        let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (rx_tx, rx) = mpsc::channel::<Vec<u8>>(128);
+
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(transport);
+            let uplink = async move {
+                while let Some(pkt) = tx_rx.recv().await {
+                    if pkt.len() > u16::MAX as usize {
+                        continue;
+                    }
+                    let mut frame = Vec::with_capacity(dest_addr_encoded.len() + 4 + pkt.len());
+                    frame.extend_from_slice(&dest_addr_encoded);
+                    frame.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+                    frame.extend_from_slice(b"\r\n");
+                    frame.extend_from_slice(&pkt);
+                    if w.write_all(&frame).await.is_err() || w.flush().await.is_err() {
+                        break;
+                    }
+                }
+                let _ = w.shutdown().await;
+            };
+            let downlink = async move {
+                loop {
+                    let mut atyp = [0u8; 1];
+                    if r.read_exact(&mut atyp).await.is_err() {
+                        break;
+                    }
+                    let skip_len = match atyp[0] {
+                        0x01 => 4 + 2,
+                        0x03 => {
+                            let mut dlen = [0u8; 1];
+                            if r.read_exact(&mut dlen).await.is_err() {
+                                break;
+                            }
+                            dlen[0] as usize + 2
+                        }
+                        0x04 => 16 + 2,
+                        _ => break,
+                    };
+                    let mut skip = vec![0u8; skip_len];
+                    if r.read_exact(&mut skip).await.is_err() {
+                        break;
+                    }
+                    let mut len_crlf = [0u8; 4];
+                    if r.read_exact(&mut len_crlf).await.is_err() {
+                        break;
+                    }
+                    if len_crlf[2] != b'\r' || len_crlf[3] != b'\n' {
+                        break;
+                    }
+                    let plen = u16::from_be_bytes([len_crlf[0], len_crlf[1]]) as usize;
+                    let mut pkt = vec![0u8; plen];
+                    if r.read_exact(&mut pkt).await.is_err() {
+                        break;
+                    }
+                    if rx_tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(uplink, downlink);
+        });
+
+        let target = dest
+            .as_socket_addr()
+            .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), dest.port));
+        Ok((
+            TunnelUdpSocket {
+                tx,
+                rx: tokio::sync::Mutex::new(rx),
+            },
+            target,
+        ))
     }
 }
 
@@ -776,7 +1077,7 @@ impl ShadowsocksOutbound {
     }
 }
 
-// ---------- VMess AEAD Outbound ----------
+// ---------- VMess AEAD Outbound (TCP/TLS/WS) ----------
 
 #[derive(Clone)]
 pub struct VmessOutbound {
@@ -786,6 +1087,7 @@ pub struct VmessOutbound {
     pub uuid: Uuid,
     pub security: Option<String>,
     pub tls: Option<(TlsConnector, String)>,
+    pub ws: Option<WsClientConfig>,
 }
 
 impl std::fmt::Debug for VmessOutbound {
@@ -796,6 +1098,7 @@ impl std::fmt::Debug for VmessOutbound {
             .field("server_port", &self.server_port)
             .field("security", &self.security)
             .field("tls", &self.tls.as_ref().map(|(_, sni)| sni))
+            .field("ws", &self.ws.as_ref().map(|w| &w.path))
             .finish()
     }
 }
@@ -818,6 +1121,7 @@ impl VmessOutbound {
             .ok_or_else(|| anyhow!("{tag}: vmess outbound requires a user"))?;
         let uuid = Uuid::parse_str(&user.id)?;
         let tls = build_optional_outbound_tls(&vnext.address, stream_settings)?;
+        let ws = WsClientConfig::from_stream_settings(&vnext.address, stream_settings);
         Ok(Self {
             tag,
             server_addr: vnext.address,
@@ -825,6 +1129,7 @@ impl VmessOutbound {
             uuid,
             security: user.security,
             tls,
+            ws,
         })
     }
 
@@ -843,8 +1148,17 @@ impl VmessOutbound {
             let sni = ServerName::try_from(sni_str.clone())
                 .map_err(|_| anyhow!("{}: invalid TLS serverName '{sni_str}'", self.tag))?;
             let tls_stream = connector.connect(sni, tcp).await?;
-            spawn_vmess_client_bridge(tls_stream, &self.uuid, dest, self.security.as_deref())
-                .await?
+            if let Some(ref ws_cfg) = self.ws {
+                let ws_stream = ws_cfg.upgrade(tls_stream).await?;
+                spawn_vmess_client_bridge(ws_stream, &self.uuid, dest, self.security.as_deref())
+                    .await?
+            } else {
+                spawn_vmess_client_bridge(tls_stream, &self.uuid, dest, self.security.as_deref())
+                    .await?
+            }
+        } else if let Some(ref ws_cfg) = self.ws {
+            let ws_stream = ws_cfg.upgrade(tcp).await?;
+            spawn_vmess_client_bridge(ws_stream, &self.uuid, dest, self.security.as_deref()).await?
         } else {
             spawn_vmess_client_bridge(tcp, &self.uuid, dest, self.security.as_deref()).await?
         };

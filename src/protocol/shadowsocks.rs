@@ -731,8 +731,36 @@ impl ShadowsocksHandler {
         let (mut remote_read, mut remote_write) = tokio::io::split(remote);
         let (mut client_read, mut client_write) = tokio::io::split(stream);
 
+        let controls = stats
+            .as_ref()
+            .map(|s| s.session_controls(&session_email, session_level))
+            .unwrap_or_default();
+        let live_stats = controls.is_active() && stats.is_some();
+        let up_lim = controls.uplink_limiter.clone();
+        let down_lim = controls.downlink_limiter.clone();
+        let quota = controls.traffic_quota;
+
         let mut up_total = 0u64;
         if !initial_payload.is_empty() {
+            if let Some(ref lim) = up_lim {
+                lim.acquire(initial_payload.len()).await;
+            }
+            if live_stats {
+                if let Some(ref s) = stats {
+                    s.record_traffic(
+                        &self.tag,
+                        Some(&session_email),
+                        outbound.tag(),
+                        initial_payload.len() as u64,
+                        0,
+                    );
+                    if let Some(limit) = quota {
+                        if s.user_total_traffic(&session_email) > limit {
+                            bail!("user '{session_email}' exceeded traffic quota ({limit} bytes)");
+                        }
+                    }
+                }
+            }
             remote_write.write_all(&initial_payload).await?;
             remote_write.flush().await?;
             up_total += initial_payload.len() as u64;
@@ -768,6 +796,27 @@ impl ShadowsocksHandler {
                     .map_err(|_| anyhow!("Shadowsocks 2022 chunk payload auth failed"))?;
                 read_nonce += 1;
                 activity.touch();
+                if let Some(ref lim) = up_lim {
+                    lim.acquire(pt.len()).await;
+                }
+                if live_stats {
+                    if let Some(ref s) = stats {
+                        s.record_traffic(
+                            &self.tag,
+                            Some(&session_email),
+                            outbound.tag(),
+                            pt.len() as u64,
+                            0,
+                        );
+                        if let Some(limit) = quota {
+                            if s.user_total_traffic(&session_email) > limit {
+                                bail!(
+                                    "user '{session_email}' exceeded traffic quota ({limit} bytes)"
+                                );
+                            }
+                        }
+                    }
+                }
                 remote_write.write_all(pt).await?;
                 remote_write.flush().await?;
                 transferred += pt.len() as u64;
@@ -792,6 +841,27 @@ impl ShadowsocksHandler {
                     return Ok::<u64, anyhow::Error>(transferred);
                 }
                 activity.touch();
+                if let Some(ref lim) = down_lim {
+                    lim.acquire(n).await;
+                }
+                if live_stats {
+                    if let Some(ref s) = stats {
+                        s.record_traffic(
+                            &self.tag,
+                            Some(&session_email),
+                            outbound.tag(),
+                            0,
+                            n as u64,
+                        );
+                        if let Some(limit) = quota {
+                            if s.user_total_traffic(&session_email) > limit {
+                                bail!(
+                                    "user '{session_email}' exceeded traffic quota ({limit} bytes)"
+                                );
+                            }
+                        }
+                    }
+                }
                 let chunk = &plain_buf[..n];
 
                 if !resp_header_sent {
@@ -867,8 +937,10 @@ impl ShadowsocksHandler {
             }
         };
 
-        if let Some(s) = &stats {
-            s.record_traffic(&self.tag, Some(&session_email), outbound.tag(), up, down);
+        if !live_stats {
+            if let Some(s) = &stats {
+                s.record_traffic(&self.tag, Some(&session_email), outbound.tag(), up, down);
+            }
         }
         Ok(())
     }

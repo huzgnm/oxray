@@ -1,5 +1,5 @@
-//! Built-in Xray-compatible DNS resolver supporting static `hosts`, UDP DNS (RFC 1035),
-//! DNS-over-HTTPS (DoH RFC 8484), and in-memory TTL caching.
+//! Built-in Xray-compatible DNS resolver supporting static `hosts`, domain-scoped split-DNS,
+//! UDP DNS (RFC 1035), DNS-over-TLS (DoT RFC 7858), DNS-over-HTTPS (DoH RFC 8484), and TTL cache.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -14,6 +14,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rand::Rng;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio_rustls::TlsConnector;
 
@@ -35,14 +36,64 @@ pub enum DnsQueryStrategy {
 }
 
 #[derive(Debug, Clone)]
-enum UpstreamDns {
+enum UpstreamTransport {
     Localhost,
     Udp(SocketAddr),
+    Dot {
+        host: String,
+        port: u16,
+    },
     Doh {
         host: String,
         port: u16,
         path: String,
     },
+}
+
+#[derive(Debug, Clone)]
+enum DnsDomainFilter {
+    Full(String),
+    Suffix(String),
+    Keyword(String),
+}
+
+impl DnsDomainFilter {
+    fn parse(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("full:") {
+            Self::Full(rest.to_string())
+        } else if let Some(rest) = lower.strip_prefix("domain:") {
+            Self::Suffix(rest.to_string())
+        } else if let Some(rest) = lower.strip_prefix("keyword:") {
+            Self::Keyword(rest.to_string())
+        } else {
+            Self::Suffix(lower)
+        }
+    }
+
+    fn matches(&self, domain: &str) -> bool {
+        match self {
+            Self::Full(d) => domain == d,
+            Self::Suffix(d) => {
+                domain == d
+                    || (domain.ends_with(d)
+                        && domain.as_bytes().get(domain.len() - d.len() - 1) == Some(&b'.'))
+            }
+            Self::Keyword(k) => domain.contains(k),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UpstreamDns {
+    transport: UpstreamTransport,
+    domains: Vec<DnsDomainFilter>,
+}
+
+impl UpstreamDns {
+    fn matches_domain(&self, lower_domain: &str) -> bool {
+        self.domains.is_empty() || self.domains.iter().any(|f| f.matches(lower_domain))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -76,12 +127,21 @@ impl DnsResolver {
 
         let mut upstreams = Vec::new();
         for srv in &cfg.servers {
-            let addr_str = match srv {
-                DnsServerSpec::Address(s) => s.trim(),
-                DnsServerSpec::Object { address, .. } => address.trim(),
+            let (addr_str, port_override, raw_domains) = match srv {
+                DnsServerSpec::Address(s) => (s.trim(), None, &[][..]),
+                DnsServerSpec::Object {
+                    address,
+                    port,
+                    domains,
+                } => (address.trim(), *port, domains.as_slice()),
             };
-            if addr_str.eq_ignore_ascii_case("localhost") {
-                upstreams.push(UpstreamDns::Localhost);
+            let domains: Vec<DnsDomainFilter> = raw_domains
+                .iter()
+                .map(|d| DnsDomainFilter::parse(d))
+                .collect();
+
+            let transport = if addr_str.eq_ignore_ascii_case("localhost") {
+                UpstreamTransport::Localhost
             } else if let Some(rest) = addr_str
                 .strip_prefix("https://")
                 .or_else(|| addr_str.strip_prefix("https+local://"))
@@ -91,21 +151,40 @@ impl DnsResolver {
                     None => (rest, "/dns-query".to_string()),
                 };
                 let (host, port) = match host_port.rsplit_once(':') {
-                    Some((h, p)) if !h.contains(']') => (h.to_string(), p.parse().unwrap_or(443)),
-                    _ => (host_port.to_string(), 443),
+                    Some((h, p)) if !h.contains(']') => (
+                        h.to_string(),
+                        port_override.unwrap_or(p.parse().unwrap_or(443)),
+                    ),
+                    _ => (host_port.to_string(), port_override.unwrap_or(443)),
                 };
-                upstreams.push(UpstreamDns::Doh { host, port, path });
+                UpstreamTransport::Doh { host, port, path }
+            } else if let Some(rest) = addr_str
+                .strip_prefix("tls://")
+                .or_else(|| addr_str.strip_prefix("tls+local://"))
+            {
+                let (host, port) = match rest.rsplit_once(':') {
+                    Some((h, p)) if !h.contains(']') => (
+                        h.to_string(),
+                        port_override.unwrap_or(p.parse().unwrap_or(853)),
+                    ),
+                    _ => (rest.to_string(), port_override.unwrap_or(853)),
+                };
+                UpstreamTransport::Dot { host, port }
             } else if let Ok(sa) = addr_str.parse::<SocketAddr>() {
-                upstreams.push(UpstreamDns::Udp(sa));
+                UpstreamTransport::Udp(sa)
             } else if let Ok(ip) = addr_str.parse::<IpAddr>() {
-                upstreams.push(UpstreamDns::Udp(SocketAddr::new(ip, 53)));
+                UpstreamTransport::Udp(SocketAddr::new(ip, port_override.unwrap_or(53)))
             } else {
                 bail!("unsupported DNS server address '{addr_str}'");
-            }
+            };
+            upstreams.push(UpstreamDns { transport, domains });
         }
 
         if upstreams.is_empty() {
-            upstreams.push(UpstreamDns::Localhost);
+            upstreams.push(UpstreamDns {
+                transport: UpstreamTransport::Localhost,
+                domains: Vec::new(),
+            });
         }
 
         let strategy = match cfg
@@ -134,7 +213,7 @@ impl DnsResolver {
         })
     }
 
-    /// Resolves `domain` into IP addresses using static `hosts`, TTL cache, and configured upstreams.
+    /// Resolves `domain` into IP addresses using static `hosts`, TTL cache, and domain-scoped upstreams.
     pub async fn resolve(&self, domain: &str) -> Result<Vec<IpAddr>> {
         let lower = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if let Ok(ip) = lower.parse::<IpAddr>() {
@@ -151,14 +230,25 @@ impl DnsResolver {
             DnsQueryStrategy::UseIp => &[QTYPE_A, QTYPE_AAAA],
         };
 
+        // Prioritize domain-specific upstreams matching `lower`, then general fallback upstreams.
+        let mut ordered: Vec<&UpstreamDns> = self
+            .upstreams
+            .iter()
+            .filter(|u| !u.domains.is_empty() && u.matches_domain(&lower))
+            .collect();
+        ordered.extend(self.upstreams.iter().filter(|u| u.domains.is_empty()));
+
         let mut all_ips = Vec::new();
         for &qtype in qtypes {
             if let Some(cached) = self.get_cached(&lower, qtype) {
                 all_ips.extend(cached);
                 continue;
             }
-            for upstream in &self.upstreams {
-                match self.query_upstream(upstream, &lower, qtype).await {
+            for upstream in &ordered {
+                match self
+                    .query_upstream(&upstream.transport, &lower, qtype)
+                    .await
+                {
                     Ok((ips, ttl)) if !ips.is_empty() => {
                         self.put_cached(lower.clone(), qtype, ips.clone(), ttl);
                         all_ips.extend(ips);
@@ -215,12 +305,12 @@ impl DnsResolver {
 
     async fn query_upstream(
         &self,
-        upstream: &UpstreamDns,
+        upstream: &UpstreamTransport,
         domain: &str,
         qtype: u16,
     ) -> Result<(Vec<IpAddr>, Duration)> {
         match upstream {
-            UpstreamDns::Localhost => {
+            UpstreamTransport::Localhost => {
                 let addrs = tokio::net::lookup_host((domain, 0)).await?;
                 let ips: Vec<IpAddr> = addrs
                     .map(|sa| sa.ip())
@@ -230,7 +320,7 @@ impl DnsResolver {
                     .collect();
                 Ok((ips, Duration::from_secs(60)))
             }
-            UpstreamDns::Udp(server) => {
+            UpstreamTransport::Udp(server) => {
                 let tx_id: u16 = rand::thread_rng().gen();
                 let query = encode_dns_query(tx_id, domain, qtype)?;
                 let bind_addr = if server.is_ipv4() {
@@ -248,7 +338,32 @@ impl DnsResolver {
                     .map_err(|_| anyhow!("DNS UDP timeout for {server}"))??;
                 decode_dns_response(&resp[..n], tx_id)
             }
-            UpstreamDns::Doh { host, port, path } => {
+            UpstreamTransport::Dot { host, port } => {
+                let tx_id: u16 = rand::thread_rng().gen();
+                let query = encode_dns_query(tx_id, domain, qtype)?;
+                let tcp = TcpStream::connect((host.as_str(), *port)).await?;
+                let sni = ServerName::try_from(host.clone())
+                    .map_err(|_| anyhow!("invalid DoT SNI '{host}'"))?;
+                let mut tls = self.tls_connector.connect(sni, tcp).await?;
+
+                let mut framed = Vec::with_capacity(2 + query.len());
+                framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+                framed.extend_from_slice(&query);
+                tls.write_all(&framed).await?;
+                tls.flush().await?;
+
+                let mut len_buf = [0u8; 2];
+                tokio::time::timeout(DNS_UDP_TIMEOUT, tls.read_exact(&mut len_buf))
+                    .await
+                    .map_err(|_| anyhow!("DoT timeout for {host}:{port}"))??;
+                let resp_len = u16::from_be_bytes(len_buf) as usize;
+                let mut resp = vec![0u8; resp_len];
+                tokio::time::timeout(DNS_UDP_TIMEOUT, tls.read_exact(&mut resp))
+                    .await
+                    .map_err(|_| anyhow!("DoT body timeout for {host}:{port}"))??;
+                decode_dns_response(&resp, tx_id)
+            }
+            UpstreamTransport::Doh { host, port, path } => {
                 let query = encode_dns_query(0, domain, qtype)?;
                 let tcp = TcpStream::connect((host.as_str(), *port)).await?;
                 let sni = ServerName::try_from(host.clone())

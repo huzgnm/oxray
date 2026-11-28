@@ -18,11 +18,12 @@ use crate::config::{
 use crate::net::addr::{Address, Destination};
 use crate::outbound::proxy::{
     HttpOutbound, OutboundStream, ShadowsocksOutbound, SocksOutbound, TrojanOutbound,
-    VlessOutbound, VmessOutbound,
+    TunnelUdpSocket, VlessOutbound, VmessOutbound,
 };
 use crate::outbound::wireguard::{WgUdpSocket, WireGuardOutbound};
 
-/// Applies `sockopt` (`tcpNoDelay`, `tcpKeepAliveIdle`, `tcpKeepAliveInterval`) to a connected `TcpStream`.
+/// Applies `sockopt` (`tcpNoDelay`, `tcpKeepAliveIdle`, `tcpKeepAliveInterval`, Linux `mark`/`interface`)
+/// to a connected `TcpStream`.
 pub fn apply_tcp_sockopt(stream: &TcpStream, sockopt: Option<&SockoptConfig>) {
     let nodelay = sockopt.and_then(|s| s.tcp_no_delay).unwrap_or(true);
     let _ = stream.set_nodelay(nodelay);
@@ -30,6 +31,7 @@ pub fn apply_tcp_sockopt(stream: &TcpStream, sockopt: Option<&SockoptConfig>) {
     let Some(opt) = sockopt else {
         return;
     };
+    let sock_ref = SockRef::from(stream);
     let idle = opt.tcp_keep_alive_idle.filter(|&v| v > 0);
     let interval = opt.tcp_keep_alive_interval.filter(|&v| v > 0);
     if idle.is_some() || interval.is_some() {
@@ -43,29 +45,57 @@ pub fn apply_tcp_sockopt(stream: &TcpStream, sockopt: Option<&SockoptConfig>) {
         if let Some(i) = interval {
             ka = ka.with_interval(Duration::from_secs(i));
         }
-        let sock_ref = SockRef::from(stream);
         let _ = sock_ref.set_tcp_keepalive(&ka);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(mark) = opt.mark.filter(|&m| m > 0) {
+            let _ = sock_ref.set_mark(mark);
+        }
+        if let Some(ref iface) = opt.interface {
+            if !iface.is_empty() {
+                let _ = sock_ref.bind_device(Some(iface.as_bytes()));
+            }
+        }
     }
 }
 
-/// Unified outbound UDP socket supporting direct OS UDP sockets and userspace WireGuard UDP.
+/// Unified outbound UDP socket supporting Full-Cone direct OS UDP, userspace WireGuard UDP,
+/// and tunneled VLESS/Trojan UDP proxy chains.
 pub enum OutboundUdp {
     Direct(UdpSocket),
+    /// Unconnected Full-Cone NAT UDP socket: sends to `default_target` and accepts replies from any remote peer.
+    DirectFullCone {
+        sock: UdpSocket,
+        default_target: SocketAddr,
+    },
     WireGuard(WgUdpSocket),
+    Tunnel(TunnelUdpSocket),
 }
 
 impl OutboundUdp {
     pub async fn send(&self, buf: &[u8]) -> io::Result<usize> {
         match self {
             OutboundUdp::Direct(s) => s.send(buf).await,
+            OutboundUdp::DirectFullCone {
+                sock,
+                default_target,
+            } => sock.send_to(buf, *default_target).await,
             OutboundUdp::WireGuard(s) => s.send(buf).await,
+            OutboundUdp::Tunnel(s) => s.send(buf).await,
         }
     }
 
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             OutboundUdp::Direct(s) => s.recv(buf).await,
+            OutboundUdp::DirectFullCone { sock, .. } => {
+                let (n, _) = sock.recv_from(buf).await?;
+                Ok(n)
+            }
             OutboundUdp::WireGuard(s) => s.recv(buf).await,
+            OutboundUdp::Tunnel(s) => s.recv(buf).await,
         }
     }
 }
@@ -244,11 +274,25 @@ impl Outbound {
             }
             Outbound::Freedom(f) => {
                 let (sock, target) = f.dial_udp(dest).await?;
-                Ok((OutboundUdp::Direct(sock), target))
+                Ok((
+                    OutboundUdp::DirectFullCone {
+                        sock,
+                        default_target: target,
+                    },
+                    target,
+                ))
             }
             Outbound::WireGuard(w) => {
                 let (sock, target) = w.dial_udp(dest).await?;
                 Ok((OutboundUdp::WireGuard(sock), target))
+            }
+            Outbound::Vless(v) => {
+                let (sock, target) = v.dial_udp(dest).await?;
+                Ok((OutboundUdp::Tunnel(sock), target))
+            }
+            Outbound::Trojan(t) => {
+                let (sock, target) = t.dial_udp(dest).await?;
+                Ok((OutboundUdp::Tunnel(sock), target))
             }
             Outbound::Socks(s) => {
                 bail!(
@@ -258,18 +302,6 @@ impl Outbound {
             }
             Outbound::Http(h) => {
                 bail!("UDP relay over HTTP outbound '{}' is not supported", h.tag)
-            }
-            Outbound::Vless(v) => {
-                bail!(
-                    "UDP relay over VLESS outbound '{}' is not supported yet",
-                    v.tag
-                )
-            }
-            Outbound::Trojan(t) => {
-                bail!(
-                    "UDP relay over Trojan outbound '{}' is not supported yet",
-                    t.tag
-                )
             }
             Outbound::Shadowsocks(s) => {
                 bail!(
@@ -375,10 +407,6 @@ impl FreedomOutbound {
         let socket = UdpSocket::bind(bind_addr)
             .await
             .with_context(|| format!("failed to bind UDP socket on {bind_addr}"))?;
-        socket
-            .connect(target)
-            .await
-            .with_context(|| format!("failed to connect UDP socket to {target}"))?;
         Ok((socket, target))
     }
 }

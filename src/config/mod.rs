@@ -82,6 +82,8 @@ pub enum DnsServerSpec {
         address: String,
         #[serde(default)]
         port: Option<u16>,
+        #[serde(default)]
+        domains: Vec<String>,
     },
 }
 
@@ -416,6 +418,7 @@ pub struct RealitySettings {
     pub xver: u8,
     #[serde(default)]
     pub server_names: Vec<String>,
+    #[serde(default)]
     pub private_key: String,
     #[serde(default)]
     pub min_client_ver: String,
@@ -425,6 +428,10 @@ pub struct RealitySettings {
     pub max_time_diff: u64,
     #[serde(default)]
     pub short_ids: Vec<String>,
+    // Client-side REALITY outbound fields
+    pub server_name: Option<String>,
+    pub public_key: Option<String>,
+    pub short_id: Option<String>,
 }
 
 impl RealitySettings {
@@ -521,6 +528,9 @@ pub struct SockoptConfig {
     pub accept_proxy_protocol: bool,
     #[serde(default)]
     pub reuse_port: bool,
+    pub mark: Option<u32>,
+    pub interface: Option<String>,
+    pub tcp_fast_open: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -18,7 +18,7 @@ use crate::net::idle::{
     copy_bidirectional_idle, ActivityTimer, CONN_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT,
 };
 use crate::net::sniff::sniff_stream;
-use crate::protocol::vision::{relay_vless_vision, FLOW_VISION, FLOW_VISION_UDP443};
+use crate::protocol::vision::{FLOW_VISION, FLOW_VISION_UDP443};
 use crate::router::Router;
 use crate::stats::StatsRegistry;
 use crate::transport::ConnectionMeta;
@@ -262,10 +262,33 @@ impl VlessHandler {
                         "accepted VLESS Vision TCP"
                     );
                     let remote = outbound.dial_tcp(&orig_dest).await?;
-                    let (up, down) =
-                        relay_vless_vision(stream, remote, header.uuid, header.version).await?;
-                    if let Some(s) = &stats {
-                        s.record_traffic(&self.tag, Some(&client.email), outbound.tag(), up, down);
+                    let controls = stats
+                        .as_ref()
+                        .map(|s| s.session_controls(&client.email, client.level))
+                        .unwrap_or_default();
+                    let (up, down, recorded_live) =
+                        crate::protocol::vision::relay_vless_vision_controlled(
+                            stream,
+                            remote,
+                            header.uuid,
+                            header.version,
+                            &controls,
+                            stats.as_ref(),
+                            &self.tag,
+                            &client.email,
+                            outbound.tag(),
+                        )
+                        .await?;
+                    if !recorded_live {
+                        if let Some(s) = &stats {
+                            s.record_traffic(
+                                &self.tag,
+                                Some(&client.email),
+                                outbound.tag(),
+                                up,
+                                down,
+                            );
+                        }
                     }
                     tracing::debug!(
                         inbound = %self.tag,

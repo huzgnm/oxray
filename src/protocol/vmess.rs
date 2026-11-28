@@ -341,8 +341,39 @@ impl VmessHandler {
         let mut writer_state =
             VmessChunkWriter::new(req.security, &resp_body_key, &resp_body_iv, req.opt)?;
 
+        let controls = stats
+            .as_ref()
+            .map(|s| s.session_controls(&client.email, client.level))
+            .unwrap_or_default();
+        let live_stats = controls.is_active() && stats.is_some();
+        let up_lim = controls.uplink_limiter.clone();
+        let down_lim = controls.downlink_limiter.clone();
+        let quota = controls.traffic_quota;
+
         let mut up_init = 0u64;
         if !initial_chunk.is_empty() {
+            if let Some(ref lim) = up_lim {
+                lim.acquire(initial_chunk.len()).await;
+            }
+            if live_stats {
+                if let Some(ref s) = stats {
+                    s.record_traffic(
+                        &self.tag,
+                        Some(&client.email),
+                        outbound.tag(),
+                        initial_chunk.len() as u64,
+                        0,
+                    );
+                    if let Some(limit) = quota {
+                        if s.user_total_traffic(&client.email) > limit {
+                            bail!(
+                                "user '{}' exceeded traffic quota ({limit} bytes)",
+                                client.email
+                            );
+                        }
+                    }
+                }
+            }
             remote_write.write_all(&initial_chunk).await?;
             remote_write.flush().await?;
             up_init = initial_chunk.len() as u64;
@@ -357,6 +388,28 @@ impl VmessHandler {
                     continue;
                 }
                 activity.touch();
+                if let Some(ref lim) = up_lim {
+                    lim.acquire(chunk.len()).await;
+                }
+                if live_stats {
+                    if let Some(ref s) = stats {
+                        s.record_traffic(
+                            &self.tag,
+                            Some(&client.email),
+                            outbound.tag(),
+                            chunk.len() as u64,
+                            0,
+                        );
+                        if let Some(limit) = quota {
+                            if s.user_total_traffic(&client.email) > limit {
+                                bail!(
+                                    "user '{}' exceeded traffic quota ({limit} bytes)",
+                                    client.email
+                                );
+                            }
+                        }
+                    }
+                }
                 remote_write.write_all(&chunk).await?;
                 remote_write.flush().await?;
                 transferred += chunk.len() as u64;
@@ -376,6 +429,28 @@ impl VmessHandler {
                     return Ok::<u64, anyhow::Error>(transferred);
                 }
                 activity.touch();
+                if let Some(ref lim) = down_lim {
+                    lim.acquire(n).await;
+                }
+                if live_stats {
+                    if let Some(ref s) = stats {
+                        s.record_traffic(
+                            &self.tag,
+                            Some(&client.email),
+                            outbound.tag(),
+                            0,
+                            n as u64,
+                        );
+                        if let Some(limit) = quota {
+                            if s.user_total_traffic(&client.email) > limit {
+                                bail!(
+                                    "user '{}' exceeded traffic quota ({limit} bytes)",
+                                    client.email
+                                );
+                            }
+                        }
+                    }
+                }
                 writer_state
                     .write_chunk(&mut client_write, &buf[..n])
                     .await?;
@@ -390,8 +465,10 @@ impl VmessHandler {
             }
         };
 
-        if let Some(s) = &stats {
-            s.record_traffic(&self.tag, Some(&client.email), outbound.tag(), up, down);
+        if !live_stats {
+            if let Some(s) = &stats {
+                s.record_traffic(&self.tag, Some(&client.email), outbound.tag(), up, down);
+            }
         }
         Ok(())
     }

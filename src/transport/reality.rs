@@ -5,7 +5,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use rand::RngCore;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305};
+use ring::aead::{
+    Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM, CHACHA20_POLY1305,
+};
+use ring::digest::{self, SHA256};
 use ring::hkdf::{KeyType, Prk, Salt, HKDF_SHA256};
 use ring::hmac;
 use ring::rand::SystemRandom;
@@ -713,6 +716,529 @@ pub fn seal_reality_client_hello(
 
     hello_raw[39..71].copy_from_slice(&in_out);
     Ok(auth_key)
+}
+
+// ---------- Client-Side REALITY Outbound Connector (RFC 8446 TLS 1.3 + REALITY Auth) ----------
+
+#[derive(Debug, Clone)]
+pub struct RealityClientConfig {
+    pub server_name: String,
+    pub server_public_key: [u8; 32],
+    pub short_id: [u8; 8],
+}
+
+impl RealityClientConfig {
+    pub fn from_settings(default_sni: &str, settings: &RealitySettings) -> Result<Self> {
+        let server_name = settings
+            .server_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| settings.server_names.first().map(|s| s.as_str()))
+            .unwrap_or(default_sni)
+            .to_string();
+        let pub_b64 = settings
+            .public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("REALITY outbound requires realitySettings.publicKey"))?;
+        let pub_bytes = URL_SAFE_NO_PAD
+            .decode(pub_b64)
+            .or_else(|_| STANDARD.decode(pub_b64))
+            .context("invalid base64 in realitySettings.publicKey")?;
+        if pub_bytes.len() != 32 {
+            bail!(
+                "realitySettings.publicKey must decode to 32 bytes, got {}",
+                pub_bytes.len()
+            );
+        }
+        let mut server_public_key = [0u8; 32];
+        server_public_key.copy_from_slice(&pub_bytes);
+
+        let mut short_id = [0u8; 8];
+        if let Some(sid_hex) = settings.short_id.as_deref().map(str::trim) {
+            if !sid_hex.is_empty() {
+                if sid_hex.len() > 16 || sid_hex.len() % 2 != 0 {
+                    bail!("invalid realitySettings.shortId '{sid_hex}'");
+                }
+                let raw = hex::decode(sid_hex).with_context(|| {
+                    format!("invalid hex in realitySettings.shortId '{sid_hex}'")
+                })?;
+                short_id[..raw.len()].copy_from_slice(&raw);
+            }
+        } else if let Some(first_sid) = settings.short_ids.first() {
+            let trimmed = first_sid.trim();
+            if !trimmed.is_empty() {
+                let raw = hex::decode(trimmed)?;
+                let n = raw.len().min(8);
+                short_id[..n].copy_from_slice(&raw[..n]);
+            }
+        }
+
+        Ok(Self {
+            server_name,
+            server_public_key,
+            short_id,
+        })
+    }
+}
+
+/// Completes a genuine RFC 8446 TLS 1.3 + REALITY client handshake over `tcp`,
+/// verifying the server's ephemeral HMAC-SHA512 Ed25519 certificate and `CertificateVerify`,
+/// and returns a bidirectional `DuplexStream` encrypted with TLS 1.3 `TLS_AES_128_GCM_SHA256`.
+pub async fn connect_reality(
+    mut tcp: TcpStream,
+    cfg: &RealityClientConfig,
+) -> Result<tokio::io::DuplexStream> {
+    let mut raw_priv = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw_priv);
+    let client_secret = StaticSecret::from(raw_priv);
+    let client_pub = PublicKey::from(&client_secret);
+
+    let mut ch_raw = build_tls13_client_hello(&cfg.server_name, client_pub.as_bytes());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as u32;
+    let auth_key = seal_reality_client_hello(
+        &mut ch_raw,
+        &cfg.server_public_key,
+        &client_secret.to_bytes(),
+        (1, 8, 24),
+        now,
+        &cfg.short_id,
+    )?;
+
+    let mut ch_rec = Vec::with_capacity(5 + ch_raw.len());
+    ch_rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+    ch_rec.extend_from_slice(&(ch_raw.len() as u16).to_be_bytes());
+    ch_rec.extend_from_slice(&ch_raw);
+    tcp.write_all(&ch_rec).await?;
+    tcp.flush().await?;
+
+    // Read ServerHello record
+    let mut sh_hdr = [0u8; 5];
+    tcp.read_exact(&mut sh_hdr).await?;
+    if sh_hdr[0] != 0x16 {
+        bail!(
+            "REALITY server did not return TLS Handshake record (got 0x{:02x})",
+            sh_hdr[0]
+        );
+    }
+    let sh_len = u16::from_be_bytes([sh_hdr[3], sh_hdr[4]]) as usize;
+    if sh_len == 0 || sh_len > MAX_TLS_RECORD_LEN {
+        bail!("invalid REALITY ServerHello length {sh_len}");
+    }
+    let mut sh_raw = vec![0u8; sh_len];
+    tcp.read_exact(&mut sh_raw).await?;
+
+    let server_ephemeral_pub = extract_server_hello_x25519(&sh_raw)?;
+    let ecdhe_shared = client_secret.diffie_hellman(&PublicKey::from(server_ephemeral_pub));
+
+    // TLS 1.3 handshake key schedule
+    let empty_hash = digest::digest(&SHA256, b"");
+    let early_secret = tls13_hkdf_extract(&[0u8; 32], &[0u8; 32]);
+    let derived = tls13_hkdf_expand_label(&early_secret, b"derived", empty_hash.as_ref(), 32);
+    let hs_secret = tls13_hkdf_extract(&derived, ecdhe_shared.as_bytes());
+
+    let mut transcript = Vec::with_capacity(ch_raw.len() + sh_raw.len() + 1024);
+    transcript.extend_from_slice(&ch_raw);
+    transcript.extend_from_slice(&sh_raw);
+    let ch_sh_hash = digest::digest(&SHA256, &transcript);
+
+    let c_hs_secret = tls13_hkdf_expand_label(&hs_secret, b"c hs traffic", ch_sh_hash.as_ref(), 32);
+    let s_hs_secret = tls13_hkdf_expand_label(&hs_secret, b"s hs traffic", ch_sh_hash.as_ref(), 32);
+    let c_hs_key = tls13_hkdf_expand_label(&c_hs_secret, b"key", b"", 16);
+    let c_hs_iv = tls13_hkdf_expand_label(&c_hs_secret, b"iv", b"", 12);
+    let s_hs_key = tls13_hkdf_expand_label(&s_hs_secret, b"key", b"", 16);
+    let s_hs_iv = tls13_hkdf_expand_label(&s_hs_secret, b"iv", b"", 12);
+
+    let mut s_hs_seq = 0u64;
+    let mut hs_stream = Vec::new();
+    let mut saw_cert_verified = false;
+    let mut saw_server_finished = false;
+    let mut cert_ed25519_pub = [0u8; 32];
+
+    while !saw_server_finished {
+        let mut rec_hdr = [0u8; 5];
+        tcp.read_exact(&mut rec_hdr).await?;
+        let rec_len = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
+        if rec_len > MAX_TLS_RECORD_LEN + 256 {
+            bail!("oversized REALITY handshake record: {rec_len}");
+        }
+        let mut rec_body = vec![0u8; rec_len];
+        tcp.read_exact(&mut rec_body).await?;
+
+        if rec_hdr[0] == 0x14 {
+            continue; // ChangeCipherSpec
+        }
+        if rec_hdr[0] != 0x17 {
+            bail!(
+                "unexpected TLS record type 0x{:02x} during REALITY handshake",
+                rec_hdr[0]
+            );
+        }
+        let (inner_type, plain) =
+            tls13_decrypt_record(&s_hs_key, &s_hs_iv, s_hs_seq, &rec_hdr, &rec_body)?;
+        s_hs_seq += 1;
+        if inner_type != 0x16 {
+            bail!("unexpected inner content type 0x{inner_type:02x} during REALITY handshake");
+        }
+        hs_stream.extend_from_slice(&plain);
+
+        let mut cursor = 0;
+        while cursor + 4 <= hs_stream.len() {
+            let mtype = hs_stream[cursor];
+            let mlen = ((hs_stream[cursor + 1] as usize) << 16)
+                | ((hs_stream[cursor + 2] as usize) << 8)
+                | (hs_stream[cursor + 3] as usize);
+            if cursor + 4 + mlen > hs_stream.len() {
+                break;
+            }
+            let msg = &hs_stream[cursor..cursor + 4 + mlen];
+            match mtype {
+                0x0b => {
+                    if msg.len() < 11 {
+                        bail!("truncated REALITY Certificate message");
+                    }
+                    let ctx_len = msg[4] as usize;
+                    let list_off = 5 + ctx_len;
+                    if list_off + 6 > msg.len() {
+                        bail!("truncated REALITY Certificate list");
+                    }
+                    let cert_len = ((msg[list_off + 3] as usize) << 16)
+                        | ((msg[list_off + 4] as usize) << 8)
+                        | (msg[list_off + 5] as usize);
+                    if list_off + 6 + cert_len > msg.len() {
+                        bail!("truncated REALITY Certificate DER");
+                    }
+                    let cert_der = &msg[list_off + 6..list_off + 6 + cert_len];
+                    let (pub_k, cert_sig) = extract_ed25519_pub_and_sig_from_der(cert_der)
+                        .ok_or_else(|| {
+                            anyhow!("REALITY server certificate is not valid Ed25519")
+                        })?;
+                    let expected_hmac = compute_reality_cert_hmac(&auth_key, &pub_k);
+                    if cert_sig != expected_hmac {
+                        bail!("REALITY server certificate HMAC-SHA512 verification failed");
+                    }
+                    cert_ed25519_pub = pub_k;
+                    saw_cert_verified = true;
+                    transcript.extend_from_slice(msg);
+                }
+                0x0f => {
+                    let pre_cv_hash = digest::digest(&SHA256, &transcript);
+                    let mut verify_content = vec![0x20u8; 64];
+                    verify_content.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
+                    verify_content.extend_from_slice(pre_cv_hash.as_ref());
+                    if msg.len() < 8 {
+                        bail!("truncated CertificateVerify");
+                    }
+                    let scheme = u16::from_be_bytes([msg[4], msg[5]]);
+                    if scheme != 0x0807 {
+                        bail!("unexpected REALITY CertificateVerify scheme 0x{scheme:04x}");
+                    }
+                    let sig_len = u16::from_be_bytes([msg[6], msg[7]]) as usize;
+                    if 8 + sig_len > msg.len() {
+                        bail!("truncated CertificateVerify signature");
+                    }
+                    let verifier = ring::signature::UnparsedPublicKey::new(
+                        &ring::signature::ED25519,
+                        &cert_ed25519_pub,
+                    );
+                    verifier
+                        .verify(&verify_content, &msg[8..8 + sig_len])
+                        .map_err(|_| {
+                            anyhow!("REALITY CertificateVerify Ed25519 signature invalid")
+                        })?;
+                    transcript.extend_from_slice(msg);
+                }
+                0x14 => {
+                    let pre_fin_hash = digest::digest(&SHA256, &transcript);
+                    let fin_key = tls13_hkdf_expand_label(&s_hs_secret, b"finished", b"", 32);
+                    let expected_fin = hmac::sign(
+                        &hmac::Key::new(hmac::HMAC_SHA256, &fin_key),
+                        pre_fin_hash.as_ref(),
+                    );
+                    if &msg[4..] != expected_fin.as_ref() {
+                        bail!("REALITY ServerFinished MAC mismatch");
+                    }
+                    transcript.extend_from_slice(msg);
+                    saw_server_finished = true;
+                }
+                _ => {
+                    transcript.extend_from_slice(msg);
+                }
+            }
+            cursor += 4 + mlen;
+        }
+        hs_stream.drain(..cursor);
+    }
+
+    if !saw_cert_verified {
+        bail!("REALITY server did not present a verified ephemeral certificate");
+    }
+
+    // Derive TLS 1.3 Application Data keys & send ClientFinished
+    let sf_hash = digest::digest(&SHA256, &transcript);
+    let derived_hs = tls13_hkdf_expand_label(&hs_secret, b"derived", empty_hash.as_ref(), 32);
+    let master_secret = tls13_hkdf_extract(&derived_hs, &[0u8; 32]);
+    let c_app_secret =
+        tls13_hkdf_expand_label(&master_secret, b"c ap traffic", sf_hash.as_ref(), 32);
+    let s_app_secret =
+        tls13_hkdf_expand_label(&master_secret, b"s ap traffic", sf_hash.as_ref(), 32);
+    let c_app_key = tls13_hkdf_expand_label(&c_app_secret, b"key", b"", 16);
+    let c_app_iv = tls13_hkdf_expand_label(&c_app_secret, b"iv", b"", 12);
+    let s_app_key = tls13_hkdf_expand_label(&s_app_secret, b"key", b"", 16);
+    let s_app_iv = tls13_hkdf_expand_label(&s_app_secret, b"iv", b"", 12);
+
+    let c_fin_key = tls13_hkdf_expand_label(&c_hs_secret, b"finished", b"", 32);
+    let c_fin_mac = hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, &c_fin_key),
+        sf_hash.as_ref(),
+    );
+    let mut c_fin_msg = vec![0x14, 0x00, 0x00, 32];
+    c_fin_msg.extend_from_slice(c_fin_mac.as_ref());
+    let c_fin_rec = tls13_encrypt_record(&c_hs_key, &c_hs_iv, 0, 0x16, &c_fin_msg)?;
+    tcp.write_all(&c_fin_rec).await?;
+    tcp.flush().await?;
+
+    let (app_stream, bridge_stream) = tokio::io::duplex(65536);
+
+    tokio::spawn(async move {
+        let (mut tcp_r, mut tcp_w) = tokio::io::split(tcp);
+        let (mut br_r, mut br_w) = tokio::io::split(bridge_stream);
+
+        let uplink = async move {
+            let mut seq = 0u64;
+            let mut buf = vec![0u8; 16000];
+            while let Ok(n) = br_r.read(&mut buf).await {
+                if n == 0 {
+                    // Send TLS close_notify alert (warning=1, close_notify=0)
+                    if let Ok(rec) = tls13_encrypt_record(&c_app_key, &c_app_iv, seq, 0x15, &[1, 0])
+                    {
+                        let _ = tcp_w.write_all(&rec).await;
+                    }
+                    let _ = tcp_w.shutdown().await;
+                    break;
+                }
+                let Ok(rec) = tls13_encrypt_record(&c_app_key, &c_app_iv, seq, 0x17, &buf[..n])
+                else {
+                    break;
+                };
+                seq += 1;
+                if tcp_w.write_all(&rec).await.is_err() || tcp_w.flush().await.is_err() {
+                    break;
+                }
+            }
+        };
+
+        let downlink = async move {
+            let mut seq = 0u64;
+            let mut hdr = [0u8; 5];
+            while tcp_r.read_exact(&mut hdr).await.is_ok() {
+                let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+                if len > MAX_TLS_RECORD_LEN + 256 {
+                    break;
+                }
+                let mut body = vec![0u8; len];
+                if tcp_r.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                if hdr[0] == 0x14 {
+                    continue;
+                }
+                if hdr[0] != 0x17 {
+                    break;
+                }
+                let Ok((inner_type, plain)) =
+                    tls13_decrypt_record(&s_app_key, &s_app_iv, seq, &hdr, &body)
+                else {
+                    break;
+                };
+                seq += 1;
+                match inner_type {
+                    0x17 => {
+                        if br_w.write_all(&plain).await.is_err() || br_w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                    0x16 => {
+                        // Post-handshake NewSessionTicket — ignore
+                    }
+                    0x15 => break, // TLS alert (e.g. close_notify)
+                    _ => break,
+                }
+            }
+            let _ = br_w.shutdown().await;
+        };
+
+        tokio::join!(uplink, downlink);
+    });
+
+    Ok(app_stream)
+}
+
+fn tls13_hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, salt);
+    let tag = hmac::sign(&key, ikm);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+fn tls13_hkdf_expand_label(secret: &[u8], label: &[u8], context: &[u8], out_len: usize) -> Vec<u8> {
+    let mut full_label = Vec::with_capacity(6 + label.len());
+    full_label.extend_from_slice(b"tls13 ");
+    full_label.extend_from_slice(label);
+
+    let mut info = Vec::with_capacity(4 + full_label.len() + context.len() + 1);
+    info.extend_from_slice(&(out_len as u16).to_be_bytes());
+    info.push(full_label.len() as u8);
+    info.extend_from_slice(&full_label);
+    info.push(context.len() as u8);
+    info.extend_from_slice(context);
+    info.push(0x01);
+
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let tag = hmac::sign(&key, &info);
+    tag.as_ref()[..out_len].to_vec()
+}
+
+fn tls13_make_nonce(iv: &[u8], seq: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(iv);
+    let seq_bytes = seq.to_be_bytes();
+    for i in 0..8 {
+        nonce[4 + i] ^= seq_bytes[i];
+    }
+    nonce
+}
+
+fn tls13_encrypt_record(
+    key: &[u8],
+    iv: &[u8],
+    seq: u64,
+    content_type: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let mut inner = Vec::with_capacity(payload.len() + 1 + 16);
+    inner.extend_from_slice(payload);
+    inner.push(content_type);
+    let enc_len = (inner.len() + 16) as u16;
+    let aad = [
+        0x17,
+        0x03,
+        0x03,
+        (enc_len >> 8) as u8,
+        (enc_len & 0xff) as u8,
+    ];
+    let unbound = UnboundKey::new(&AES_128_GCM, key)
+        .map_err(|_| anyhow!("failed to init TLS 1.3 AES-128-GCM key"))?;
+    let aead_key = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(tls13_make_nonce(iv, seq));
+    aead_key
+        .seal_in_place_append_tag(nonce, Aad::from(&aad), &mut inner)
+        .map_err(|_| anyhow!("TLS 1.3 record encryption failed"))?;
+    let mut rec = Vec::with_capacity(5 + inner.len());
+    rec.extend_from_slice(&aad);
+    rec.extend_from_slice(&inner);
+    Ok(rec)
+}
+
+fn tls13_decrypt_record(
+    key: &[u8],
+    iv: &[u8],
+    seq: u64,
+    hdr: &[u8; 5],
+    ciphertext: &[u8],
+) -> Result<(u8, Vec<u8>)> {
+    let unbound = UnboundKey::new(&AES_128_GCM, key)
+        .map_err(|_| anyhow!("failed to init TLS 1.3 AES-128-GCM key"))?;
+    let aead_key = LessSafeKey::new(unbound);
+    let nonce = Nonce::assume_unique_for_key(tls13_make_nonce(iv, seq));
+    let mut buf = ciphertext.to_vec();
+    let plain = aead_key
+        .open_in_place(nonce, Aad::from(hdr), &mut buf)
+        .map_err(|_| anyhow!("TLS 1.3 record decryption failed"))?;
+    let mut end = plain.len();
+    while end > 0 && plain[end - 1] == 0 {
+        end -= 1;
+    }
+    if end == 0 {
+        bail!("empty TLS 1.3 inner plaintext");
+    }
+    Ok((plain[end - 1], plain[..end - 1].to_vec()))
+}
+
+fn build_tls13_client_hello(sni: &str, client_pub: &[u8; 32]) -> Vec<u8> {
+    let mut random = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut random);
+
+    let mut exts = Vec::new();
+    let sni_bytes = sni.as_bytes();
+    let sni_list_len = (3 + sni_bytes.len()) as u16;
+    exts.extend_from_slice(&0x0000u16.to_be_bytes());
+    exts.extend_from_slice(&(2 + sni_list_len).to_be_bytes());
+    exts.extend_from_slice(&sni_list_len.to_be_bytes());
+    exts.push(0x00);
+    exts.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+    exts.extend_from_slice(sni_bytes);
+
+    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]); // supported_versions: TLS 1.3
+    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]); // supported_groups: X25519
+    exts.extend_from_slice(&[0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x08, 0x07, 0x04, 0x03]); // sig_algs
+    exts.extend_from_slice(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]); // key_share
+    exts.extend_from_slice(client_pub);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]);
+    body.extend_from_slice(&random);
+    body.push(32);
+    body.extend_from_slice(&[0u8; 32]);
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+    body.extend_from_slice(&[0x01, 0x00]);
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+
+    let mut hs = Vec::with_capacity(4 + body.len());
+    hs.push(0x01);
+    let len = body.len();
+    hs.push(((len >> 16) & 0xff) as u8);
+    hs.push(((len >> 8) & 0xff) as u8);
+    hs.push((len & 0xff) as u8);
+    hs.extend_from_slice(&body);
+    hs
+}
+
+fn extract_server_hello_x25519(sh_raw: &[u8]) -> Result<[u8; 32]> {
+    if sh_raw.len() < 42 || sh_raw[0] != 0x02 {
+        bail!("invalid TLS ServerHello");
+    }
+    let mut pos = 4 + 2 + 32;
+    let sid_len = sh_raw[pos] as usize;
+    pos += 1 + sid_len + 2 + 1;
+    if pos + 2 > sh_raw.len() {
+        bail!("truncated ServerHello extensions");
+    }
+    let ext_len = u16::from_be_bytes([sh_raw[pos], sh_raw[pos + 1]]) as usize;
+    pos += 2;
+    let end = (pos + ext_len).min(sh_raw.len());
+    while pos + 4 <= end {
+        let et = u16::from_be_bytes([sh_raw[pos], sh_raw[pos + 1]]);
+        let el = u16::from_be_bytes([sh_raw[pos + 2], sh_raw[pos + 3]]) as usize;
+        pos += 4;
+        if et == 0x0033 && el == 36 && pos + 36 <= end {
+            let group = u16::from_be_bytes([sh_raw[pos], sh_raw[pos + 1]]);
+            if group != 0x001d {
+                bail!("unexpected ServerHello key_share group 0x{group:04x}");
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&sh_raw[pos + 4..pos + 36]);
+            return Ok(key);
+        }
+        pos += el;
+    }
+    bail!("ServerHello missing X25519 key_share")
 }
 
 fn sni_matches(pattern: &str, sni: &str) -> bool {
