@@ -5,7 +5,7 @@ pub mod vision;
 pub mod vless;
 pub mod vmess;
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::Result;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -16,16 +16,22 @@ use crate::protocol::shadowsocks::ShadowsocksHandler;
 use crate::protocol::trojan::TrojanHandler;
 use crate::protocol::vless::VlessHandler;
 use crate::protocol::vmess::VmessHandler;
-use crate::router::Router;
+use crate::router::HotRouter;
 use crate::stats::StatsRegistry;
 use crate::transport::ConnectionMeta;
 
 #[derive(Clone)]
 pub struct SessionServices {
-    pub router: Arc<Router>,
+    pub router: HotRouter,
     pub stats: Option<Arc<StatsRegistry>>,
-    pub dns: Option<Arc<DnsResolver>>,
+    pub dns: Arc<RwLock<Option<Arc<DnsResolver>>>>,
     pub access_log: Option<AccessLogger>,
+}
+
+impl SessionServices {
+    pub fn current_dns(&self) -> Option<Arc<DnsResolver>> {
+        self.dns.read().ok().and_then(|g| g.clone())
+    }
 }
 
 #[derive(Clone)]
@@ -55,14 +61,16 @@ impl InboundProtocol {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let router = services.router.current();
+        let dns = services.current_dns();
         match self {
             InboundProtocol::Vless(h) => {
                 h.handle_connection(
                     stream,
                     meta,
-                    services.router,
+                    router,
                     services.stats,
-                    services.dns,
+                    dns,
                     services.access_log,
                 )
                 .await
@@ -71,9 +79,9 @@ impl InboundProtocol {
                 h.handle_connection(
                     stream,
                     meta,
-                    services.router,
+                    router,
                     services.stats,
-                    services.dns,
+                    dns,
                     services.access_log,
                 )
                 .await
@@ -82,9 +90,9 @@ impl InboundProtocol {
                 h.handle_connection(
                     stream,
                     meta,
-                    services.router,
+                    router,
                     services.stats,
-                    services.dns,
+                    dns,
                     services.access_log,
                 )
                 .await
@@ -93,9 +101,9 @@ impl InboundProtocol {
                 h.handle_connection(
                     stream,
                     meta,
-                    services.router,
+                    router,
                     services.stats,
-                    services.dns,
+                    dns,
                     services.access_log,
                 )
                 .await

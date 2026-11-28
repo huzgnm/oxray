@@ -18,13 +18,18 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::outbound::observatory::ObservatoryState;
 use crate::protocol::InboundProtocol;
+use crate::server::ReloadHandle;
 use crate::stats::StatsRegistry;
 
-/// Shared handle allowing the management API to query traffic stats and dynamically add/remove users.
+/// Shared handle allowing the management API to query traffic stats, Prometheus metrics,
+/// observatory health, hot-reload config, and dynamically add/remove users.
 pub struct ApiContext {
     pub stats: Arc<StatsRegistry>,
     pub inbounds: HashMap<String, InboundProtocol>,
+    pub observatory: Arc<ObservatoryState>,
+    pub reload_handle: Option<ReloadHandle>,
 }
 
 /// Custom HTTP body supporting both regular JSON responses and HTTP/2 gRPC responses with trailers.
@@ -74,6 +79,15 @@ impl Body for ApiBody {
             return Poll::Ready(Some(Ok(Frame::trailers(t))));
         }
         Poll::Ready(None)
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        if self.trailers.is_none() {
+            if let Some(ref d) = self.data {
+                return hyper::body::SizeHint::with_exact(d.len() as u64);
+            }
+        }
+        hyper::body::SizeHint::default()
     }
 }
 
@@ -145,8 +159,48 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
         return handle_grpc_handler(req, &path, &ctx).await;
     }
 
-    // --- 3. JSON REST Management API (/api/v1/...) ---
+    // --- 3. Observability & JSON REST Management API (/metrics, /healthz, /api/v1/...) ---
     match (method, path.as_str()) {
+        (Method::GET, "/metrics") => {
+            let body = ctx.stats.render_prometheus(Some(&ctx.observatory));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+                .body(ApiBody::json(body.into_bytes()))
+                .unwrap()
+        }
+        (Method::GET, "/healthz") => json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
+                "uptime": ctx.stats.uptime_secs(),
+            }),
+        ),
+        (Method::GET, "/api/v1/observatory") => {
+            let snapshot = ctx.observatory.snapshot();
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "outbounds": snapshot }),
+            )
+        }
+        (Method::POST, "/api/v1/reload") => {
+            let Some(ref handle) = ctx.reload_handle else {
+                return json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &serde_json::json!({ "error": "reload handle unavailable" }),
+                );
+            };
+            match handle.reload_from_disk() {
+                Ok(()) => {
+                    json_response(StatusCode::OK, &serde_json::json!({ "status": "reloaded" }))
+                }
+                Err(e) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &serde_json::json!({ "error": e.to_string() }),
+                ),
+            }
+        }
         (Method::GET, "/api/v1/stats") => {
             let mut pattern = String::new();
             let mut reset = false;

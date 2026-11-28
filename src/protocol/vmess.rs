@@ -938,6 +938,122 @@ impl VmessTestClient {
     }
 }
 
+/// Bridges an already-connected transport stream into a bidirectional `DuplexStream`
+/// speaking client-side VMess AEAD (`alterId == 0`) with chunk masking.
+pub async fn spawn_vmess_client_bridge<S>(
+    mut transport: S,
+    uuid: &Uuid,
+    dest: &Destination,
+    security_name: Option<&str>,
+) -> Result<tokio::io::DuplexStream>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let security = match security_name
+        .unwrap_or("aes-128-gcm")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "chacha20-poly1305" => SEC_CHACHA20_POLY1305,
+        "none" | "zero" => SEC_NONE,
+        _ => SEC_AES_128_GCM,
+    };
+
+    let (hdr_wire, client) = VmessTestClient::build_request(uuid, dest, security)?;
+    transport.write_all(&hdr_wire).await?;
+    transport.flush().await?;
+
+    let (app_stream, bridge_stream) = tokio::io::duplex(65536);
+
+    tokio::spawn(async move {
+        let (mut trans_r, mut trans_w) = tokio::io::split(transport);
+        let (mut bridge_r, mut bridge_w) = tokio::io::split(bridge_stream);
+
+        let body_key = client.body_key;
+        let body_iv = client.body_iv;
+        let opt = client.opt;
+        let sec = client.security;
+        let expected_v = client.resp_auth_v;
+
+        let uplink = async {
+            let Ok(mut writer) = VmessChunkWriter::new(sec, &body_key, &body_iv, opt) else {
+                return;
+            };
+            let mut buf = vec![0u8; MAX_CHUNK_PAYLOAD];
+            while let Ok(n) = bridge_r.read(&mut buf).await {
+                if n == 0 {
+                    let _ = writer.write_eof(&mut trans_w).await;
+                    let _ = trans_w.shutdown().await;
+                    break;
+                }
+                if writer.write_chunk(&mut trans_w, &buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        };
+
+        let downlink = async {
+            let resp_key: [u8; 16] = Sha256::digest(body_key)[..16].try_into().unwrap();
+            let resp_iv: [u8; 16] = Sha256::digest(body_iv)[..16].try_into().unwrap();
+
+            let mut enc_len = [0u8; 18];
+            if trans_r.read_exact(&mut enc_len).await.is_err() {
+                return;
+            }
+            let len_key = vmess_kdf16(&resp_key, &[KDF_SALT_RESP_LEN_KEY]);
+            let len_iv: [u8; 12] = vmess_kdf(&resp_iv, &[KDF_SALT_RESP_LEN_IV])[..12]
+                .try_into()
+                .unwrap();
+            let Ok(len_pt) = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &len_key).unwrap())
+                .open_in_place(
+                    Nonce::assume_unique_for_key(len_iv),
+                    Aad::empty(),
+                    &mut enc_len,
+                )
+            else {
+                return;
+            };
+            let rlen = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+            let mut enc_hdr = vec![0u8; rlen + 16];
+            if trans_r.read_exact(&mut enc_hdr).await.is_err() {
+                return;
+            }
+            let hdr_key = vmess_kdf16(&resp_key, &[KDF_SALT_RESP_KEY]);
+            let hdr_iv: [u8; 12] = vmess_kdf(&resp_iv, &[KDF_SALT_RESP_IV])[..12]
+                .try_into()
+                .unwrap();
+            let Ok(hdr_pt) = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &hdr_key).unwrap())
+                .open_in_place(
+                    Nonce::assume_unique_for_key(hdr_iv),
+                    Aad::empty(),
+                    &mut enc_hdr,
+                )
+            else {
+                return;
+            };
+            if hdr_pt.is_empty() || hdr_pt[0] != expected_v {
+                return;
+            }
+
+            let Ok(mut reader) = VmessChunkReader::new(sec, &resp_key, &resp_iv, opt) else {
+                return;
+            };
+            while let Ok(Some(chunk)) = reader.read_chunk(&mut trans_r).await {
+                if bridge_w.write_all(&chunk).await.is_err() {
+                    break;
+                }
+                let _ = bridge_w.flush().await;
+            }
+            let _ = bridge_w.shutdown().await;
+        };
+
+        tokio::join!(uplink, downlink);
+    });
+
+    Ok(app_stream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
