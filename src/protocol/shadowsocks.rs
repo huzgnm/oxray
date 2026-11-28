@@ -19,7 +19,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
 use crate::config::{ShadowsocksInboundSettings, SniffingConfig};
+use crate::net::access_log::AccessLogger;
 use crate::net::addr::{Address, Destination};
+use crate::net::dns::DnsResolver;
 use crate::net::idle::{ActivityTimer, CONN_IDLE_TIMEOUT, HANDSHAKE_TIMEOUT};
 use crate::net::sniff::sniff_bytes;
 use crate::net::udp::UdpNat;
@@ -603,12 +605,15 @@ impl ShadowsocksHandler {
         Ok(session)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn handle_connection<S>(
         &self,
         mut stream: S,
         meta: ConnectionMeta,
         router: Arc<Router>,
         stats: Option<Arc<StatsRegistry>>,
+        dns: Option<Arc<DnsResolver>>,
+        access_log: Option<AccessLogger>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -730,7 +735,18 @@ impl ShadowsocksHandler {
             }
         }
 
-        let outbound = router.route_with_protocol(&self.tag, &route_dest, sniffed_proto);
+        let outbound = router
+            .route_async(&self.tag, &route_dest, sniffed_proto, dns.as_deref())
+            .await;
+        if let Some(ref alog) = access_log {
+            alog.log_accepted(
+                meta.peer_addr,
+                &dial_dest,
+                &self.tag,
+                outbound.tag(),
+                &self.email,
+            );
+        }
         tracing::info!(
             inbound = %self.tag,
             user = %user_email,
