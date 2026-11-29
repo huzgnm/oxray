@@ -31,6 +31,7 @@ const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const TLS_EXT_SERVER_NAME: u16 = 0x0000;
 const TLS_EXT_KEY_SHARE: u16 = 0x0033;
 const TLS_GROUP_X25519: u16 = 0x001d;
+const TLS_GROUP_X25519_MLKEM768: u16 = 0x11ec;
 const MAX_TLS_RECORD_LEN: usize = 16384;
 
 /// Generates a new X25519 keypair encoded in URL-safe Base64 without padding (identical to `xray x25519`).
@@ -80,6 +81,9 @@ pub struct RealityAcceptor {
     max_time_diff_ms: u64,
     min_client_ver: Option<(u8, u8, u8)>,
     max_client_ver: Option<(u8, u8, u8)>,
+    /// Restricts the TLS 1.3 cipher suite (tests use it to cover every suite the REALITY
+    /// client must handle); `None` = rustls defaults.
+    cipher_suite: Option<rustls::SupportedCipherSuite>,
 }
 
 pub enum RealityAcceptOutcome {
@@ -114,7 +118,14 @@ impl RealityAcceptor {
             max_time_diff_ms: settings.max_time_diff,
             min_client_ver,
             max_client_ver,
+            cipher_suite: None,
         })
+    }
+
+    /// Only negotiates `suite` (for tests of the client side).
+    pub fn with_cipher_suite(mut self, suite: rustls::SupportedCipherSuite) -> Self {
+        self.cipher_suite = Some(suite);
+        self
     }
 
     /// Inspects the incoming TLS `ClientHello`, authenticates REALITY clients, and either:
@@ -163,7 +174,7 @@ impl RealityAcceptor {
         };
 
         // Build ephemeral TLS 1.3 ServerConfig with HMAC-SHA512-signed Ed25519 certificate
-        let tls_acceptor = build_reality_tls_acceptor(&auth.auth_key)?;
+        let tls_acceptor = build_reality_tls_acceptor(&auth.auth_key, self.cipher_suite)?;
         let prefixed = TlsRecordReader::new(PrefixedStream::new(raw_bytes, tcp));
         let tls_stream = tokio::time::timeout_at(deadline, tls_acceptor.accept(prefixed))
             .await
@@ -440,6 +451,7 @@ fn parse_x25519_key_share(data: &[u8]) -> Option<[u8; 32]> {
         return None;
     }
     let shares_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+    let mut hybrid = None;
     let mut pos = 2;
     let end = (2 + shares_len).min(data.len());
     while pos + 4 <= end {
@@ -454,9 +466,15 @@ fn parse_x25519_key_share(data: &[u8]) -> Option<[u8; 32]> {
             key.copy_from_slice(&data[pos..pos + 32]);
             return Some(key);
         }
+        // Same fallback as Xray: the X25519 half of an X25519MLKEM768 share.
+        if group == TLS_GROUP_X25519_MLKEM768 && key_len == 1184 + 32 && hybrid.is_none() {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&data[pos + 1184..pos + key_len]);
+            hybrid = Some(key);
+        }
         pos += key_len;
     }
-    None
+    hybrid
 }
 
 struct RealityKeyLen;
@@ -558,7 +576,10 @@ impl SigningKey for AlwaysEd25519 {
 
 /// Builds a per-connection TLS 1.3 `TlsAcceptor` carrying an ephemeral Ed25519 certificate whose
 /// X.509 signature is `HMAC-SHA512(authKey, ed25519PubKey)`, verifiable by REALITY clients.
-fn build_reality_tls_acceptor(auth_key: &[u8; 32]) -> Result<TlsAcceptor> {
+fn build_reality_tls_acceptor(
+    auth_key: &[u8; 32],
+    cipher_suite: Option<rustls::SupportedCipherSuite>,
+) -> Result<TlsAcceptor> {
     let rng = SystemRandom::new();
     let pkcs8_doc = Ed25519KeyPair::generate_pkcs8(&rng)
         .map_err(|_| anyhow!("failed to generate ephemeral Ed25519 keypair"))?;
@@ -575,7 +596,19 @@ fn build_reality_tls_acceptor(auth_key: &[u8; 32]) -> Result<TlsAcceptor> {
         .map_err(|e| anyhow!("failed to load ephemeral Ed25519 key: {e}"))?;
     let certified = CertifiedKey::new(vec![cert], Arc::new(AlwaysEd25519 { inner: ed25519 }));
 
-    let mut cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+    let builder = match cipher_suite {
+        Some(suite) => {
+            let provider = rustls::crypto::CryptoProvider {
+                cipher_suites: vec![suite],
+                ..rustls::crypto::ring::default_provider()
+            };
+            ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .map_err(|e| anyhow!("REALITY TLS config: {e}"))?
+        }
+        None => ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]),
+    };
+    let mut cfg = builder
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
 

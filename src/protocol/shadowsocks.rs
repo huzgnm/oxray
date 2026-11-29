@@ -438,7 +438,7 @@ impl ShadowsocksHandler {
     pub async fn serve_udp(
         self: Arc<Self>,
         udp_listener: Arc<UdpSocket>,
-        router: Arc<Router>,
+        router: crate::router::HotRouter,
         stats: Option<Arc<StatsRegistry>>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) {
@@ -471,7 +471,14 @@ impl ShadowsocksHandler {
                         continue;
                     }
                     let Ok(s) = self
-                        .new_udp_session(&pkt, peer, &udp_listener, &router, &stats, &sessions)
+                        .new_udp_session(
+                            &pkt,
+                            peer,
+                            &udp_listener,
+                            &router.current(),
+                            &stats,
+                            &sessions,
+                        )
                         .await
                     else {
                         continue;
@@ -882,9 +889,15 @@ impl ShadowsocksHandler {
                         .map_err(|_| anyhow!("SS2022 initial payload seal failed"))?;
                     write_nonce += 1;
 
-                    client_write.write_all(&server_salt).await?;
-                    client_write.write_all(&hdr).await?;
-                    client_write.write_all(&payload).await?;
+                    // One write: Xray's client expects salt + header in a single read and
+                    // fails ("failed to read complete server response header") when they
+                    // arrive in separate segments.
+                    let mut first =
+                        Vec::with_capacity(server_salt.len() + hdr.len() + payload.len());
+                    first.extend_from_slice(&server_salt);
+                    first.extend_from_slice(&hdr);
+                    first.extend_from_slice(&payload);
+                    client_write.write_all(&first).await?;
                     client_write.flush().await?;
                     resp_header_sent = true;
                 } else {
@@ -910,8 +923,8 @@ impl ShadowsocksHandler {
                         .map_err(|_| anyhow!("SS2022 chunk payload seal failed"))?;
                     write_nonce += 1;
 
+                    len_buf.extend_from_slice(&payload);
                     client_write.write_all(&len_buf).await?;
-                    client_write.write_all(&payload).await?;
                     client_write.flush().await?;
                 }
                 transferred += n as u64;

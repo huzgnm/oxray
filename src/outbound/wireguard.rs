@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -138,6 +138,7 @@ pub struct WireGuardOutbound {
     reserved: [u8; 3],
     domain_strategy: WgDomainStrategy,
     stack: Arc<OnceCell<WgStackHandle>>,
+    pub sockopt: Option<crate::config::SockoptConfig>,
 }
 
 impl std::fmt::Debug for WireGuardOutbound {
@@ -191,6 +192,7 @@ impl WireGuardOutbound {
         };
 
         Ok(Self {
+            sockopt: None,
             tag,
             secret_key,
             peer_public_key,
@@ -225,20 +227,14 @@ impl WireGuardOutbound {
                         )
                     })?;
 
-                let bind_addr = if peer_sa.is_ipv4() {
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-                } else {
-                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-                };
-                let udp = UdpSocket::bind(bind_addr).await.with_context(|| {
-                    format!("{}: failed to bind WireGuard UDP socket", self.tag)
-                })?;
-                udp.connect(peer_sa).await.with_context(|| {
-                    format!(
-                        "{}: failed to connect WireGuard UDP socket to {peer_sa}",
-                        self.tag
-                    )
-                })?;
+                let udp = crate::net::sockopt::connected_udp(peer_sa, None, self.sockopt.as_ref())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "{}: failed to open WireGuard UDP socket to {peer_sa}",
+                            self.tag
+                        )
+                    })?;
 
                 let tunn = Tunn::new(
                     StaticSecret::from(self.secret_key),

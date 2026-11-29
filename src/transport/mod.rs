@@ -3,6 +3,7 @@ pub mod httpupgrade;
 pub mod prefixed;
 pub mod proxy_proto;
 pub mod reality;
+pub mod reality_client;
 pub mod record;
 pub mod tls;
 pub mod ws;

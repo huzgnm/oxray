@@ -3,12 +3,12 @@ pub mod proxy;
 pub mod wireguard;
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config::{
     FreedomSettings, HttpOutboundSettings, OutboundConfig, ShadowsocksOutboundSettings,
@@ -18,11 +18,12 @@ use crate::config::{
 use crate::net::addr::{Address, Destination};
 use crate::outbound::proxy::{
     HttpOutbound, OutboundStream, ShadowsocksOutbound, SocksOutbound, TrojanOutbound,
-    VlessOutbound, VmessOutbound,
+    TunnelUdpSocket, VlessOutbound, VmessOutbound,
 };
 use crate::outbound::wireguard::{WgUdpSocket, WireGuardOutbound};
 
-/// Applies `sockopt` (`tcpNoDelay`, `tcpKeepAliveIdle`, `tcpKeepAliveInterval`) to a connected `TcpStream`.
+/// Applies `sockopt` (`tcpNoDelay`, `tcpKeepAliveIdle`, `tcpKeepAliveInterval`) to a connected
+/// `TcpStream`. `mark` / `interface` are set before connecting (see [`crate::net::sockopt`]).
 pub fn apply_tcp_sockopt(stream: &TcpStream, sockopt: Option<&SockoptConfig>) {
     let nodelay = sockopt.and_then(|s| s.tcp_no_delay).unwrap_or(true);
     let _ = stream.set_nodelay(nodelay);
@@ -30,6 +31,7 @@ pub fn apply_tcp_sockopt(stream: &TcpStream, sockopt: Option<&SockoptConfig>) {
     let Some(opt) = sockopt else {
         return;
     };
+    let sock_ref = SockRef::from(stream);
     let idle = opt.tcp_keep_alive_idle.filter(|&v| v > 0);
     let interval = opt.tcp_keep_alive_interval.filter(|&v| v > 0);
     if idle.is_some() || interval.is_some() {
@@ -43,15 +45,17 @@ pub fn apply_tcp_sockopt(stream: &TcpStream, sockopt: Option<&SockoptConfig>) {
         if let Some(i) = interval {
             ka = ka.with_interval(Duration::from_secs(i));
         }
-        let sock_ref = SockRef::from(stream);
         let _ = sock_ref.set_tcp_keepalive(&ka);
     }
 }
 
-/// Unified outbound UDP socket supporting direct OS UDP sockets and userspace WireGuard UDP.
+/// Outbound UDP socket for one destination: a direct OS socket connected to it (so datagrams
+/// from any other address are dropped by the kernel), userspace WireGuard UDP, or a VLESS/Trojan
+/// UDP tunnel.
 pub enum OutboundUdp {
     Direct(UdpSocket),
     WireGuard(WgUdpSocket),
+    Tunnel(TunnelUdpSocket),
 }
 
 impl OutboundUdp {
@@ -59,6 +63,7 @@ impl OutboundUdp {
         match self {
             OutboundUdp::Direct(s) => s.send(buf).await,
             OutboundUdp::WireGuard(s) => s.send(buf).await,
+            OutboundUdp::Tunnel(s) => s.send(buf).await,
         }
     }
 
@@ -66,6 +71,7 @@ impl OutboundUdp {
         match self {
             OutboundUdp::Direct(s) => s.recv(buf).await,
             OutboundUdp::WireGuard(s) => s.recv(buf).await,
+            OutboundUdp::Tunnel(s) => s.recv(buf).await,
         }
     }
 }
@@ -148,60 +154,72 @@ impl Outbound {
             "socks" => {
                 let settings: SocksOutboundSettings = serde_json::from_value(cfg.settings.clone())
                     .with_context(|| format!("{tag}: invalid socks outbound settings"))?;
-                Ok(Outbound::Socks(SocksOutbound::from_config(tag, settings)?))
+                {
+                    let mut o = SocksOutbound::from_config(tag, settings)?;
+                    o.sockopt = sockopt;
+                    Ok(Outbound::Socks(o))
+                }
             }
             "http" => {
                 let settings: HttpOutboundSettings =
                     serde_json::from_value(cfg.settings.clone())
                         .with_context(|| format!("{tag}: invalid http outbound settings"))?;
-                Ok(Outbound::Http(HttpOutbound::from_config(
-                    tag,
-                    settings,
-                    cfg.stream_settings.as_ref(),
-                )?))
+                {
+                    let mut o =
+                        HttpOutbound::from_config(tag, settings, cfg.stream_settings.as_ref())?;
+                    o.sockopt = sockopt;
+                    Ok(Outbound::Http(o))
+                }
             }
             "vless" => {
                 let settings: VlessOutboundSettings = serde_json::from_value(cfg.settings.clone())
                     .with_context(|| format!("{tag}: invalid vless outbound settings"))?;
-                Ok(Outbound::Vless(VlessOutbound::from_config(
-                    tag,
-                    settings,
-                    cfg.stream_settings.as_ref(),
-                )?))
+                {
+                    let mut o =
+                        VlessOutbound::from_config(tag, settings, cfg.stream_settings.as_ref())?;
+                    o.sockopt = sockopt;
+                    Ok(Outbound::Vless(o))
+                }
             }
             "trojan" => {
                 let settings: TrojanOutboundSettings = serde_json::from_value(cfg.settings.clone())
                     .with_context(|| format!("{tag}: invalid trojan outbound settings"))?;
-                Ok(Outbound::Trojan(TrojanOutbound::from_config(
-                    tag,
-                    settings,
-                    cfg.stream_settings.as_ref(),
-                )?))
+                {
+                    let mut o =
+                        TrojanOutbound::from_config(tag, settings, cfg.stream_settings.as_ref())?;
+                    o.sockopt = sockopt;
+                    Ok(Outbound::Trojan(o))
+                }
             }
             "shadowsocks" => {
                 let settings: ShadowsocksOutboundSettings =
                     serde_json::from_value(cfg.settings.clone())
                         .with_context(|| format!("{tag}: invalid shadowsocks outbound settings"))?;
-                Ok(Outbound::Shadowsocks(ShadowsocksOutbound::from_config(
-                    tag, settings,
-                )?))
+                {
+                    let mut o = ShadowsocksOutbound::from_config(tag, settings)?;
+                    o.sockopt = sockopt;
+                    Ok(Outbound::Shadowsocks(o))
+                }
             }
             "vmess" => {
                 let settings: VmessOutboundSettings = serde_json::from_value(cfg.settings.clone())
                     .with_context(|| format!("{tag}: invalid vmess outbound settings"))?;
-                Ok(Outbound::Vmess(VmessOutbound::from_config(
-                    tag,
-                    settings,
-                    cfg.stream_settings.as_ref(),
-                )?))
+                {
+                    let mut o =
+                        VmessOutbound::from_config(tag, settings, cfg.stream_settings.as_ref())?;
+                    o.sockopt = sockopt;
+                    Ok(Outbound::Vmess(o))
+                }
             }
             "wireguard" => {
                 let settings: WireGuardOutboundSettings =
                     serde_json::from_value(cfg.settings.clone())
                         .with_context(|| format!("{tag}: invalid wireguard outbound settings"))?;
-                Ok(Outbound::WireGuard(WireGuardOutbound::from_config(
-                    tag, settings,
-                )?))
+                {
+                    let mut o = WireGuardOutbound::from_config(tag, settings)?;
+                    o.sockopt = sockopt;
+                    Ok(Outbound::WireGuard(o))
+                }
             }
             other => bail!("{tag}: unsupported outbound protocol '{other}'"),
         }
@@ -250,6 +268,14 @@ impl Outbound {
                 let (sock, target) = w.dial_udp(dest).await?;
                 Ok((OutboundUdp::WireGuard(sock), target))
             }
+            Outbound::Vless(v) => {
+                let (sock, target) = v.dial_udp(dest).await?;
+                Ok((OutboundUdp::Tunnel(sock), target))
+            }
+            Outbound::Trojan(t) => {
+                let (sock, target) = t.dial_udp(dest).await?;
+                Ok((OutboundUdp::Tunnel(sock), target))
+            }
             Outbound::Socks(s) => {
                 bail!(
                     "UDP relay over SOCKS5 outbound '{}' is not supported yet",
@@ -258,18 +284,6 @@ impl Outbound {
             }
             Outbound::Http(h) => {
                 bail!("UDP relay over HTTP outbound '{}' is not supported", h.tag)
-            }
-            Outbound::Vless(v) => {
-                bail!(
-                    "UDP relay over VLESS outbound '{}' is not supported yet",
-                    v.tag
-                )
-            }
-            Outbound::Trojan(t) => {
-                bail!(
-                    "UDP relay over Trojan outbound '{}' is not supported yet",
-                    t.tag
-                )
             }
             Outbound::Shadowsocks(s) => {
                 bail!(
@@ -326,26 +340,9 @@ impl FreedomOutbound {
         let addrs = self.resolve(dest).await?;
         let mut last_err = None;
         for addr in addrs {
-            let connect_res = match self.send_through {
-                Some(bind_ip) if bind_ip.is_ipv4() == addr.is_ipv4() => {
-                    let socket = if addr.is_ipv4() {
-                        TcpSocket::new_v4()
-                    } else {
-                        TcpSocket::new_v6()
-                    };
-                    match socket {
-                        Ok(sock) => {
-                            if let Err(e) = sock.bind(SocketAddr::new(bind_ip, 0)) {
-                                Err(e)
-                            } else {
-                                sock.connect(addr).await
-                            }
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-                _ => TcpStream::connect(addr).await,
-            };
+            let connect_res =
+                crate::net::sockopt::connect_addr(addr, self.send_through, self.sockopt.as_ref())
+                    .await;
 
             match connect_res {
                 Ok(stream) => {
@@ -366,19 +363,10 @@ impl FreedomOutbound {
     pub async fn dial_udp(&self, dest: &Destination) -> Result<(UdpSocket, SocketAddr)> {
         let addrs = self.resolve(dest).await?;
         let target = addrs[0];
-        let bind_addr = match (self.send_through, target.ip()) {
-            (Some(st), IpAddr::V4(_)) if st.is_ipv4() => SocketAddr::new(st, 0),
-            (Some(st), IpAddr::V6(_)) if st.is_ipv6() => SocketAddr::new(st, 0),
-            (_, IpAddr::V4(_)) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            (_, IpAddr::V6(_)) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let socket = UdpSocket::bind(bind_addr)
-            .await
-            .with_context(|| format!("failed to bind UDP socket on {bind_addr}"))?;
-        socket
-            .connect(target)
-            .await
-            .with_context(|| format!("failed to connect UDP socket to {target}"))?;
+        let socket =
+            crate::net::sockopt::connected_udp(target, self.send_through, self.sockopt.as_ref())
+                .await
+                .with_context(|| format!("failed to open UDP socket to {target}"))?;
         Ok((socket, target))
     }
 }

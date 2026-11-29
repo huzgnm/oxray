@@ -2,7 +2,10 @@
 //! (Mux.Cool/XUDP, Trojan UDP, Shadowsocks 2022 UDP).
 //!
 //! Packets routed to `freedom` leave through local sockets; packets routed to a WireGuard
-//! outbound leave through one tunnel socket per outbound, and replies from both are merged.
+//! outbound leave through one tunnel socket per outbound; packets routed to a VLESS or Trojan
+//! outbound leave through one UDP tunnel per (outbound, destination). Replies from all of them
+//! are merged, each labelled with the address it really came from (for tunnels: the
+//! destination the tunnel was opened to).
 
 use std::collections::HashMap;
 use std::io;
@@ -14,6 +17,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::outbound::proxy::TunnelUdpSocket;
 use crate::outbound::wireguard::WgUdpSocket;
 
 use crate::net::addr::{Address, Destination};
@@ -39,6 +43,10 @@ pub struct UdpNat {
     wg_tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
     wg_rx: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     wg_tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// VLESS / Trojan UDP tunnels, one per (outbound, destination).
+    tunnels: tokio::sync::Mutex<HashMap<(String, Destination), Arc<TunnelUdpSocket>>>,
+    tun_tx: mpsc::Sender<(Vec<u8>, Destination)>,
+    tun_rx: tokio::sync::Mutex<mpsc::Receiver<(Vec<u8>, Destination)>>,
 }
 
 impl Drop for UdpNat {
@@ -53,6 +61,8 @@ impl Drop for UdpNat {
 
 const RESOLVE_TTL: Duration = Duration::from_secs(60);
 const RESOLVE_CACHE_MAX: usize = 256;
+/// Upper bound on proxy UDP tunnels per association (each is an upstream connection).
+const MAX_TUNNELS: usize = 64;
 
 impl UdpNat {
     pub async fn bind(
@@ -61,6 +71,7 @@ impl UdpNat {
         counter: TrafficCounter,
     ) -> io::Result<Self> {
         let (wg_tx, wg_rx) = mpsc::channel(256);
+        let (tun_tx, tun_rx) = mpsc::channel(256);
         Ok(Self {
             v4: UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?,
             v6: UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.ok(),
@@ -73,6 +84,9 @@ impl UdpNat {
             wg_tx,
             wg_rx: tokio::sync::Mutex::new(wg_rx),
             wg_tasks: Mutex::new(Vec::new()),
+            tunnels: tokio::sync::Mutex::new(HashMap::new()),
+            tun_tx,
+            tun_rx: tokio::sync::Mutex::new(tun_rx),
         })
     }
 
@@ -151,10 +165,65 @@ impl UdpNat {
                     tracing::debug!(%target, error = %e, "WireGuard UDP send failed");
                 }
             }
+            Outbound::Vless(_) | Outbound::Trojan(_) => {
+                let Some(tunnel) = self.tunnel(outbound.as_ref(), dest).await else {
+                    return;
+                };
+                self.activity.touch();
+                if !self.counter.pace_up(data.len()).await {
+                    return;
+                }
+                if tunnel.send(data).await.is_err() {
+                    // Upstream closed; open a new tunnel on the next packet.
+                    let key = (outbound.tag().to_string(), dest.clone());
+                    self.tunnels.lock().await.remove(&key);
+                }
+            }
             other => {
                 tracing::debug!(dest = %dest, outbound = %other.tag(), "UDP packet dropped: outbound cannot carry UDP");
             }
         }
+    }
+
+    /// Returns the UDP tunnel to `dest` through `outbound`, opening it on first use.
+    async fn tunnel(
+        &self,
+        outbound: &Outbound,
+        dest: &Destination,
+    ) -> Option<Arc<TunnelUdpSocket>> {
+        let key = (outbound.tag().to_string(), dest.clone());
+        let mut tunnels = self.tunnels.lock().await;
+        if let Some(t) = tunnels.get(&key) {
+            return Some(Arc::clone(t));
+        }
+        if tunnels.len() >= MAX_TUNNELS {
+            tracing::debug!(dest = %dest, "UDP packet dropped: too many proxy UDP tunnels in one association");
+            return None;
+        }
+        let sock = match outbound.dial_udp(dest).await {
+            Ok((crate::outbound::OutboundUdp::Tunnel(s), _)) => Arc::new(s),
+            Ok(_) => return None,
+            Err(e) => {
+                tracing::debug!(dest = %dest, outbound = %outbound.tag(), error = %e, "UDP tunnel failed");
+                return None;
+            }
+        };
+        let reader = Arc::clone(&sock);
+        let tx = self.tun_tx.clone();
+        let label = dest.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            while let Ok(n) = reader.recv(&mut buf).await {
+                if tx.send((buf[..n].to_vec(), label.clone())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        if let Ok(mut tasks) = self.wg_tasks.lock() {
+            tasks.push(task);
+        }
+        tunnels.insert(key, Arc::clone(&sock));
+        Some(sock)
     }
 
     async fn resolve_cached<F, Fut>(
@@ -198,6 +267,7 @@ impl UdpNat {
     pub async fn recv(&self, buf: &mut [u8], idle: Duration) -> Option<(usize, Destination)> {
         let mut buf6 = vec![0u8; if self.v6.is_some() { buf.len() } else { 0 }];
         let mut wg_rx = self.wg_rx.lock().await;
+        let mut tun_rx = self.tun_rx.lock().await;
         loop {
             let recv6 = async {
                 match &self.v6 {
@@ -205,31 +275,36 @@ impl UdpNat {
                     None => std::future::pending().await,
                 }
             };
-            let (n, from, is6) = tokio::select! {
+            let (n, from) = tokio::select! {
                 r = self.v4.recv_from(buf) => match r {
-                    Ok((n, a)) => (n, a, false),
+                    Ok((n, a)) => (n, socket_dest(a)),
                     Err(_) => continue,
                 },
                 r = recv6 => match r {
-                    Ok((n, a)) => (n, a, true),
+                    Ok((n, a)) => {
+                        buf[..n].copy_from_slice(&buf6[..n]);
+                        (n, socket_dest(a))
+                    }
                     Err(_) => continue,
                 },
                 Some((pkt, from)) = wg_rx.recv() => {
                     let n = pkt.len().min(buf.len());
                     buf[..n].copy_from_slice(&pkt[..n]);
-                    (n, from, false)
+                    (n, socket_dest(from))
+                },
+                Some((pkt, from)) = tun_rx.recv() => {
+                    let n = pkt.len().min(buf.len());
+                    buf[..n].copy_from_slice(&pkt[..n]);
+                    (n, Destination::udp(from.address, from.port))
                 },
                 _ = self.activity.wait_idle(idle) => return None,
             };
-            if is6 {
-                buf[..n].copy_from_slice(&buf6[..n]);
-            }
             self.activity.touch();
             if !self.counter.pace_down(n).await {
                 // Quota used up: end the association.
                 return None;
             }
-            return Some((n, socket_dest(from)));
+            return Some((n, from));
         }
     }
 }

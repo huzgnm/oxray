@@ -546,25 +546,31 @@ async fn zero_downtime_hot_config_reload_via_api_e2e() {
 // ---------- Reload syncs users and reports changes that need a restart ----------
 
 #[tokio::test]
-async fn reload_syncs_users_and_reports_restart_required() {
+async fn reload_syncs_users_and_inbounds_live() {
     let echo = spawn_tcp_echo_for_reload().await;
     let keep = Uuid::new_v4();
     let dropped = Uuid::new_v4();
     let added = Uuid::new_v4();
+    let later_user = Uuid::new_v4();
     let path = std::env::temp_dir().join(format!("oxray_reload_users_{}.json", Uuid::new_v4()));
-    let cfg = |users: &[(Uuid, &str)], extra_inbound: bool| {
+    // `in_port` and `sniff` change the main inbound's shape.
+    let cfg = |users: &[(Uuid, &str)], extra_inbound: bool, in_port: u16, sniff: bool| {
         let clients: Vec<_> = users
             .iter()
             .map(|(id, email)| serde_json::json!({ "id": id.to_string(), "email": email }))
             .collect();
-        let mut inbounds = vec![serde_json::json!({
-            "tag": "in", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
+        let mut main = serde_json::json!({
+            "tag": "in", "listen": "127.0.0.1", "port": in_port, "protocol": "vless",
             "settings": { "clients": clients, "decryption": "none" }
-        })];
+        });
+        if sniff {
+            main["sniffing"] = serde_json::json!({ "enabled": true, "destOverride": ["tls"] });
+        }
+        let mut inbounds = vec![main];
         if extra_inbound {
             inbounds.push(serde_json::json!({
                 "tag": "later", "listen": "127.0.0.1", "port": 0, "protocol": "vless",
-                "settings": { "clients": [{ "id": Uuid::new_v4().to_string() }], "decryption": "none" }
+                "settings": { "clients": [{ "id": later_user.to_string(), "email": "later@t" }], "decryption": "none" }
             }));
         }
         serde_json::json!({
@@ -574,7 +580,11 @@ async fn reload_syncs_users_and_reports_restart_required() {
         })
         .to_string()
     };
-    std::fs::write(&path, cfg(&[(keep, "keep@t"), (dropped, "drop@t")], false)).unwrap();
+    std::fs::write(
+        &path,
+        cfg(&[(keep, "keep@t"), (dropped, "drop@t")], false, 0, false),
+    )
+    .unwrap();
     let server = Server::build_with_path(XrayConfig::from_file(&path).unwrap(), Some(path.clone()))
         .await
         .unwrap();
@@ -589,15 +599,38 @@ async fn reload_syncs_users_and_reports_restart_required() {
             .await;
     });
 
+    let api_call = |method: &'static str, path: &'static str| async move {
+        let mut s = TcpStream::connect(api).await.unwrap();
+        s.write_all(format!("{method} {path} HTTP/1.0\r\nContent-Length: 0\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let body = String::from_utf8_lossy(&raw).to_string();
+        serde_json::from_str::<serde_json::Value>(body.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+    let addr_of = |list: &serde_json::Value, tag: &str| -> Option<SocketAddr> {
+        list["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == tag)
+            .map(|i| i["addrs"][0].as_str().unwrap().parse().unwrap())
+    };
+
     let dest = Destination::tcp(Address::Ipv4(Ipv4Addr::LOCALHOST), echo.port());
-    let works = |id: Uuid| {
+    let works = |at: SocketAddr, id: Uuid| {
         let dest = dest.clone();
         async move {
-            let mut s = TcpStream::connect(addr).await.unwrap();
+            let Ok(mut s) = TcpStream::connect(at).await else {
+                return false;
+            };
             s.write_all(&encode_request_header(&id, "", &VlessCommand::Tcp(dest)).unwrap())
                 .await
                 .unwrap();
-            s.write_all(b"ping").await.unwrap();
+            if s.write_all(b"ping").await.is_err() {
+                return false;
+            }
             let mut buf = [0u8; 6];
             matches!(
                 tokio::time::timeout(std::time::Duration::from_secs(2), s.read_exact(&mut buf))
@@ -606,29 +639,63 @@ async fn reload_syncs_users_and_reports_restart_required() {
             ) && &buf[2..] == b"ping"
         }
     };
-    assert!(works(keep).await && works(dropped).await && !works(added).await);
+    assert!(works(addr, keep).await && works(addr, dropped).await && !works(addr, added).await);
 
-    std::fs::write(&path, cfg(&[(keep, "keep@t"), (added, "add@t")], true)).unwrap();
-    let mut s = TcpStream::connect(api).await.unwrap();
-    s.write_all(b"POST /api/v1/reload HTTP/1.0\r\nContent-Length: 0\r\n\r\n")
-        .await
-        .unwrap();
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).await.unwrap();
-    let body = String::from_utf8_lossy(&raw);
-    let json: serde_json::Value =
-        serde_json::from_str(body.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert_eq!(json["status"], "partially_reloaded", "{json}");
+    // 1. Users change and a new inbound appears: both apply without a restart.
+    std::fs::write(
+        &path,
+        cfg(&[(keep, "keep@t"), (added, "add@t")], true, 0, false),
+    )
+    .unwrap();
+    let json = api_call("POST", "/api/v1/reload").await;
+    assert_eq!(json["status"], "reloaded", "{json}");
     assert_eq!(json["users_added"], serde_json::json!(["in: add@t"]));
     assert_eq!(json["users_removed"], serde_json::json!(["in: drop@t"]));
+    assert_eq!(json["inbounds_added"], serde_json::json!(["later"]));
+    assert_eq!(json["inbounds_restarted"], serde_json::json!([]));
+
+    assert!(works(addr, keep).await, "unchanged user must keep working");
+    assert!(
+        works(addr, added).await,
+        "added user must work without a restart"
+    );
+    assert!(!works(addr, dropped).await, "removed user must be refused");
+    let list = api_call("GET", "/api/v1/inbounds").await;
+    let later_addr = addr_of(&list, "later").expect("later inbound listed");
+    assert!(
+        works(later_addr, later_user).await,
+        "added inbound must serve traffic"
+    );
+
+    // 2. Inbound removed and the other one reshaped (sniffing on): stop and restart.
+    std::fs::write(&path, cfg(&[(keep, "keep@t")], false, 0, true)).unwrap();
+    let json = api_call("POST", "/api/v1/reload").await;
+    assert_eq!(json["status"], "reloaded", "{json}");
+    assert_eq!(json["inbounds_removed"], serde_json::json!(["later"]));
+    assert_eq!(json["inbounds_restarted"], serde_json::json!(["in"]));
+    assert!(
+        TcpStream::connect(later_addr).await.is_err(),
+        "removed inbound must release its port"
+    );
+    let list = api_call("GET", "/api/v1/inbounds").await;
+    assert!(addr_of(&list, "later").is_none());
+    let addr = addr_of(&list, "in").unwrap();
+    assert!(
+        works(addr, keep).await,
+        "restarted inbound must serve traffic"
+    );
+
+    // 3. A change that cannot be started (port taken) keeps the old inbound running.
+    std::fs::write(&path, cfg(&[(keep, "keep@t")], false, echo.port(), true)).unwrap();
+    let json = api_call("POST", "/api/v1/reload").await;
+    assert_eq!(json["status"], "partially_reloaded", "{json}");
     assert!(json["restart_required"][0]
         .as_str()
         .unwrap()
-        .contains("'later' was added"));
-
-    assert!(works(keep).await, "unchanged user must keep working");
-    assert!(works(added).await, "added user must work without a restart");
-    assert!(!works(dropped).await, "removed user must be refused");
+        .contains("kept the old ones"));
+    let list = api_call("GET", "/api/v1/inbounds").await;
+    let addr = addr_of(&list, "in").unwrap();
+    assert!(works(addr, keep).await, "old inbound must be restored");
 
     let _ = tx.send(());
     let _ = std::fs::remove_file(&path);

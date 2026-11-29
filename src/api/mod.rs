@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+mod add_inbound_pb;
+
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -18,16 +19,17 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::config::InboundConfig;
 use crate::outbound::observatory::ObservatoryState;
 use crate::protocol::InboundProtocol;
-use crate::server::ReloadHandle;
+use crate::server::{InboundManager, ReloadHandle};
 use crate::stats::StatsRegistry;
 
 /// Shared handle allowing the management API to query traffic stats, Prometheus metrics,
-/// observatory health, hot-reload config, and dynamically add/remove users.
+/// observatory health, hot-reload config, and dynamically manage inbounds and users.
 pub struct ApiContext {
     pub stats: Arc<StatsRegistry>,
-    pub inbounds: HashMap<String, InboundProtocol>,
+    pub inbound_manager: Arc<InboundManager>,
     pub observatory: Arc<ObservatoryState>,
     pub reload_handle: Option<ReloadHandle>,
 }
@@ -47,6 +49,10 @@ impl ApiBody {
     }
 
     fn grpc(proto_payload: &[u8], grpc_status: u32) -> Self {
+        Self::grpc_with_message(proto_payload, grpc_status, "")
+    }
+
+    fn grpc_with_message(proto_payload: &[u8], grpc_status: u32, message: &str) -> Self {
         let mut framed = Vec::with_capacity(5 + proto_payload.len());
         framed.push(0x00);
         framed.extend_from_slice(&(proto_payload.len() as u32).to_be_bytes());
@@ -57,6 +63,20 @@ impl ApiBody {
             "grpc-status",
             HeaderValue::from_str(&grpc_status.to_string()).unwrap(),
         );
+        if !message.is_empty() {
+            // grpc-message is percent-encoded UTF-8.
+            let mut enc = String::with_capacity(message.len());
+            for b in message.bytes() {
+                if (0x20..0x7f).contains(&b) && b != b'%' {
+                    enc.push(b as char);
+                } else {
+                    enc.push_str(&format!("%{b:02X}"));
+                }
+            }
+            if let Ok(v) = HeaderValue::from_str(&enc) {
+                trailers.insert("grpc-message", v);
+            }
+        }
         Self {
             data: Some(Bytes::from(framed)),
             trailers: Some(trailers),
@@ -191,13 +211,16 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
                     &serde_json::json!({ "error": "reload handle unavailable" }),
                 );
             };
-            match handle.reload_from_disk() {
+            match handle.reload_from_disk().await {
                 Ok(report) => json_response(
                     StatusCode::OK,
                     &serde_json::json!({
                         "status": if report.restart_required.is_empty() { "reloaded" } else { "partially_reloaded" },
                         "users_added": report.users_added,
                         "users_removed": report.users_removed,
+                        "inbounds_added": report.inbounds_added,
+                        "inbounds_removed": report.inbounds_removed,
+                        "inbounds_restarted": report.inbounds_restarted,
                         "restart_required": report.restart_required,
                     }),
                 ),
@@ -268,24 +291,41 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
             )
         }
         (Method::GET, "/api/v1/inbounds") => {
-            let list: Vec<serde_json::Value> = ctx
-                .inbounds
-                .iter()
-                .map(|(tag, proto)| {
-                    let users = match proto {
+            let live = ctx.inbound_manager.list_inbounds().await;
+            let list: Vec<serde_json::Value> = live
+                .into_iter()
+                .map(|info| {
+                    let users = match &info.protocol {
                         InboundProtocol::Vless(h) => h.list_user_emails(),
                         InboundProtocol::Trojan(h) => h.list_user_emails(),
                         InboundProtocol::Shadowsocks(h) => h.list_user_emails(),
                         InboundProtocol::Vmess(h) => h.list_user_emails(),
                     };
+                    let addrs: Vec<String> = info.addrs.iter().map(|a| a.to_string()).collect();
                     serde_json::json!({
-                        "tag": tag,
-                        "protocol": proto.protocol_name(),
+                        "tag": info.tag,
+                        "protocol": info.protocol.protocol_name(),
+                        "addrs": addrs,
                         "users": users,
                     })
                 })
                 .collect();
             json_response(StatusCode::OK, &serde_json::json!({ "inbounds": list }))
+        }
+        (Method::POST, "/api/v1/inbounds") => handle_add_inbound_rest(req, &ctx).await,
+        (Method::DELETE, p) if p.starts_with("/api/v1/inbounds/") && !p.contains("/users/") => {
+            let tag = &p["/api/v1/inbounds/".len()..];
+            if ctx.inbound_manager.remove_inbound(tag).await {
+                json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({ "status": "removed", "tag": tag }),
+                )
+            } else {
+                json_response(
+                    StatusCode::NOT_FOUND,
+                    &serde_json::json!({ "error": format!("inbound '{tag}' not found") }),
+                )
+            }
         }
         (Method::POST, p) if p.starts_with("/api/v1/inbounds/") && p.ends_with("/users") => {
             let tag = &p["/api/v1/inbounds/".len()..p.len() - "/users".len()];
@@ -294,7 +334,7 @@ async fn handle_request(req: Request<Incoming>, ctx: Arc<ApiContext>) -> Respons
         (Method::DELETE, p) if p.starts_with("/api/v1/inbounds/") && p.contains("/users/") => {
             let rest = &p["/api/v1/inbounds/".len()..];
             if let Some((tag, email)) = rest.split_once("/users/") {
-                handle_remove_user(tag, email, &ctx)
+                handle_remove_user(tag, email, &ctx).await
             } else {
                 json_response(
                     StatusCode::BAD_REQUEST,
@@ -373,8 +413,47 @@ struct AddUserRequest {
     flow: String,
 }
 
+async fn handle_add_inbound_rest(req: Request<Incoming>, ctx: &ApiContext) -> Response<ApiBody> {
+    let body_bytes = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": format!("failed to read body: {e}") }),
+            );
+        }
+    };
+    let cfg: InboundConfig = match serde_json::from_slice(&body_bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &serde_json::json!({ "error": format!("invalid inbound config JSON: {e}") }),
+            );
+        }
+    };
+    let tag = cfg.tag.clone().unwrap_or_default();
+    match ctx.inbound_manager.add_inbound(cfg).await {
+        Ok(addrs) => {
+            let addr_strs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+            json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "status": "added",
+                    "tag": tag,
+                    "addrs": addr_strs,
+                }),
+            )
+        }
+        Err(e) => json_response(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({ "error": e.to_string() }),
+        ),
+    }
+}
+
 async fn handle_add_user(req: Request<Incoming>, tag: &str, ctx: &ApiContext) -> Response<ApiBody> {
-    let Some(proto) = ctx.inbounds.get(tag) else {
+    let Some(proto) = ctx.inbound_manager.get_protocol(tag).await else {
         return json_response(
             StatusCode::NOT_FOUND,
             &serde_json::json!({ "error": format!("inbound '{tag}' not found") }),
@@ -495,8 +574,8 @@ async fn handle_add_user(req: Request<Incoming>, tag: &str, ctx: &ApiContext) ->
     }
 }
 
-fn handle_remove_user(tag: &str, email: &str, ctx: &ApiContext) -> Response<ApiBody> {
-    let Some(proto) = ctx.inbounds.get(tag) else {
+async fn handle_remove_user(tag: &str, email: &str, ctx: &ApiContext) -> Response<ApiBody> {
+    let Some(proto) = ctx.inbound_manager.get_protocol(tag).await else {
         return json_response(
             StatusCode::NOT_FOUND,
             &serde_json::json!({ "error": format!("inbound '{tag}' not found") }),
@@ -611,9 +690,45 @@ async fn handle_grpc_handler(
     let msg = unwrap_grpc_frame(&raw);
 
     match path {
+        "/xray.app.proxyman.command.HandlerService/AddInbound" => {
+            let cfg = match add_inbound_pb::decode_add_inbound(msg) {
+                Ok(c) => c,
+                Err(e) => return grpc_error(3, &format!("{e:#}")), // INVALID_ARGUMENT
+            };
+            let tag = cfg.tag.clone().unwrap_or_default();
+            match ctx.inbound_manager.add_inbound(cfg).await {
+                Ok(addrs) => {
+                    tracing::info!(inbound = %tag, ?addrs, "added inbound over gRPC");
+                    grpc_response(&[], 0)
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let code = if msg.contains("already exists") { 6 } else { 3 };
+                    grpc_error(code, &msg)
+                }
+            }
+        }
+        "/xray.app.proxyman.command.HandlerService/RemoveInbound" => {
+            let tag = decode_first_string(msg);
+            if ctx.inbound_manager.remove_inbound(&tag).await {
+                grpc_response(&[], 0)
+            } else {
+                grpc_response(&[], 5) // NOT_FOUND
+            }
+        }
+        "/xray.app.proxyman.command.HandlerService/ListInbounds" => {
+            let live = ctx.inbound_manager.list_inbounds().await;
+            let mut resp = Vec::new();
+            for info in live {
+                let mut entry = Vec::new();
+                encode_pb_bytes(1, info.tag.as_bytes(), &mut entry);
+                encode_pb_bytes(1, &entry, &mut resp);
+            }
+            grpc_response(&resp, 0)
+        }
         "/xray.app.proxyman.command.HandlerService/AlterInbound" => {
             let (tag, op_type, op_val) = decode_alter_inbound_request(msg);
-            let Some(proto) = ctx.inbounds.get(&tag) else {
+            let Some(proto) = ctx.inbound_manager.get_protocol(&tag).await else {
                 return grpc_response(&[], 5); // NOT_FOUND
             };
 
@@ -691,7 +806,7 @@ async fn handle_grpc_handler(
         }
         "/xray.app.proxyman.command.HandlerService/GetInboundUsersCount" => {
             let tag = decode_first_string(msg);
-            let Some(proto) = ctx.inbounds.get(&tag) else {
+            let Some(proto) = ctx.inbound_manager.get_protocol(&tag).await else {
                 return grpc_response(&[], 5);
             };
             let count = match proto {
@@ -708,7 +823,7 @@ async fn handle_grpc_handler(
             // GetInboundUserRequest { string tag = 1; string email = 2; }
             let tag = decode_string_field(msg, 1);
             let wanted = decode_string_field(msg, 2);
-            let Some(proto) = ctx.inbounds.get(&tag) else {
+            let Some(proto) = ctx.inbound_manager.get_protocol(&tag).await else {
                 return grpc_response(&[], 5);
             };
             let emails = match proto {
@@ -740,6 +855,14 @@ fn unwrap_grpc_frame(raw: &[u8]) -> &[u8] {
         }
     }
     &[]
+}
+
+fn grpc_error(grpc_status: u32, message: &str) -> Response<ApiBody> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/grpc")
+        .body(ApiBody::grpc_with_message(&[], grpc_status, message))
+        .unwrap()
 }
 
 fn grpc_response(proto_payload: &[u8], grpc_status: u32) -> Response<ApiBody> {
@@ -843,6 +966,12 @@ pub fn encode_alter_inbound_remove_user(inbound_tag: &str, email: &str) -> Vec<u
 }
 
 pub fn encode_get_inbound_users_count_request(inbound_tag: &str) -> Vec<u8> {
+    let mut req = Vec::new();
+    encode_pb_bytes(1, inbound_tag.as_bytes(), &mut req);
+    req
+}
+
+pub fn encode_remove_inbound_request(inbound_tag: &str) -> Vec<u8> {
     let mut req = Vec::new();
     encode_pb_bytes(1, inbound_tag.as_bytes(), &mut req);
     req

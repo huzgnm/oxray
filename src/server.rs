@@ -8,7 +8,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
 
 use crate::api::{ApiContext, BoundApiServer};
 use crate::config::{
@@ -70,15 +71,16 @@ impl TlsReloadHandle {
     }
 }
 
-/// Handle allowing zero-downtime hot reload of TLS certificates, routing rules, outbounds, and DNS
-/// (triggered on Unix `SIGHUP`, `POST /api/v1/reload`, or tests).
+/// Handle allowing zero-downtime hot reload of TLS certificates, routing rules, outbounds, DNS
+/// and inbounds (triggered on Unix `SIGHUP`, `POST /api/v1/reload`, or tests).
 #[derive(Clone)]
 pub struct ReloadHandle {
-    /// Running inbound handlers, for syncing users on reload.
-    inbound_handlers: HashMap<String, crate::protocol::InboundProtocol>,
-    /// Inbound config currently in effect.
-    inbound_configs: Arc<std::sync::Mutex<Vec<crate::config::InboundConfig>>>,
-    tls_reload: TlsReloadHandle,
+    inbound_manager: Arc<InboundManager>,
+    /// Config of the inbounds started from the config file (not those added over the API),
+    /// as currently running. The lock also serializes reloads.
+    inbound_configs: Arc<Mutex<Vec<InboundConfig>>>,
+    /// Tag of the `dokodemo-door` inbound that carries the API, if any.
+    api_tag: Option<String>,
     router: HotRouter,
     dns: Arc<RwLock<Option<Arc<DnsResolver>>>>,
     observatory: Arc<ObservatoryState>,
@@ -86,13 +88,23 @@ pub struct ReloadHandle {
 }
 
 impl ReloadHandle {
-    /// Reloads TLS certificates from disk without interrupting active connections.
-    pub fn reload_tls(&self) -> Result<()> {
-        self.tls_reload.reload_all()
+    /// Reloads TLS certificates of every running inbound without interrupting connections.
+    pub async fn reload_tls(&self) -> Result<()> {
+        self.inbound_manager.reload_all_tls().await
     }
 
-    /// Atomically swaps in validated outbounds, routing rules/balancers, DNS config, and reloads TLS certs.
-    pub fn reload_config(&self, cfg: &XrayConfig) -> Result<crate::reload::ReloadReport> {
+    fn file_inbounds(&self, inbounds: &[InboundConfig]) -> Vec<InboundConfig> {
+        inbounds
+            .iter()
+            .filter(|ib| !is_api_inbound(ib, self.api_tag.as_deref()))
+            .cloned()
+            .collect()
+    }
+
+    /// Swaps in validated outbounds, routing rules/balancers and DNS config, reloads TLS
+    /// certificates, and applies inbound changes: users are synced in place, added inbounds
+    /// are started, removed ones stopped, and changed ones restarted.
+    pub async fn reload_config(&self, cfg: &XrayConfig) -> Result<crate::reload::ReloadReport> {
         cfg.validate()?;
         let new_router = Arc::new(Router::build_with_observatory(
             &cfg.outbounds,
@@ -103,43 +115,101 @@ impl ReloadHandle {
             Some(dcfg) => Some(Arc::new(DnsResolver::from_config(dcfg)?)),
             None => None,
         };
-        self.tls_reload.reload_all()?;
+
+        let mut current = self.inbound_configs.lock().await;
+        self.inbound_manager.reload_all_tls().await?;
         self.router.swap(new_router);
         if let Ok(mut guard) = self.dns.write() {
             *guard = new_dns;
         }
-        let report = match self.inbound_configs.lock() {
-            Ok(mut current) => {
-                let report =
-                    crate::reload::sync_inbounds(&current, &cfg.inbounds, &self.inbound_handlers);
-                *current = crate::reload::running_after(&current, &cfg.inbounds);
-                report
+
+        let mut report = crate::reload::ReloadReport::default();
+        let wanted = self.file_inbounds(&cfg.inbounds);
+        let plan = crate::reload::plan_inbounds(&current, &wanted);
+        let mut running: Vec<InboundConfig> = Vec::with_capacity(wanted.len());
+
+        for tag in &plan.removed {
+            if self.inbound_manager.remove_inbound(tag).await {
+                report.inbounds_removed.push(tag.clone());
             }
-            Err(_) => crate::reload::ReloadReport::default(),
-        };
+        }
+        for (old_ib, new_ib) in plan.reshaped {
+            let tag = new_ib.tag.clone().unwrap_or_default();
+            self.inbound_manager.remove_inbound(&tag).await;
+            match self.inbound_manager.add_inbound(new_ib.clone()).await {
+                Ok(_) => {
+                    report.inbounds_restarted.push(tag);
+                    running.push(new_ib);
+                }
+                Err(e) => {
+                    let restored = self.inbound_manager.add_inbound(old_ib.clone()).await;
+                    report.restart_required.push(match &restored {
+                        Ok(_) => format!(
+                            "inbound '{tag}': new settings could not be started ({e:#}); kept the old ones"
+                        ),
+                        Err(e2) => format!(
+                            "inbound '{tag}': new settings could not be started ({e:#}) and the old ones could not be restored ({e2:#})"
+                        ),
+                    });
+                    if restored.is_ok() {
+                        running.push(old_ib);
+                    }
+                }
+            }
+        }
+        for new_ib in plan.added {
+            let tag = new_ib.tag.clone().unwrap_or_default();
+            match self.inbound_manager.add_inbound(new_ib.clone()).await {
+                Ok(_) => {
+                    report.inbounds_added.push(tag);
+                    running.push(new_ib);
+                }
+                Err(e) => report
+                    .restart_required
+                    .push(format!("inbound '{tag}' could not be started: {e:#}")),
+            }
+        }
+        for (old_ib, new_ib) in plan.unchanged {
+            let tag = new_ib.tag.clone().unwrap_or_default();
+            if let Some(handler) = self.inbound_manager.get_protocol(&tag).await {
+                crate::reload::sync_users(&tag, &old_ib, &new_ib, &handler, &mut report);
+            }
+            running.push(new_ib);
+        }
+        *current = running;
+
         for item in &report.restart_required {
-            tracing::warn!("reload: {item}; restart oxray to apply it");
+            tracing::warn!("reload: {item}");
         }
         tracing::info!(
             users_added = report.users_added.len(),
             users_removed = report.users_removed.len(),
-            "hot-reloaded routing, outbounds, DNS, TLS certificates and users"
+            inbounds_added = report.inbounds_added.len(),
+            inbounds_removed = report.inbounds_removed.len(),
+            inbounds_restarted = report.inbounds_restarted.len(),
+            "hot-reloaded routing, outbounds, DNS, TLS certificates and inbounds"
         );
         Ok(report)
     }
 
-    /// Re-reads the config file from disk (if started from a file) and applies it atomically;
-    /// otherwise reloads TLS certificates.
-    pub fn reload_from_disk(&self) -> Result<crate::reload::ReloadReport> {
+    /// Re-reads the config file from disk (if started from a file) and applies it; otherwise
+    /// reloads TLS certificates.
+    pub async fn reload_from_disk(&self) -> Result<crate::reload::ReloadReport> {
         if let Some(ref path) = self.config_path {
             let cfg = XrayConfig::from_file(path)
                 .with_context(|| format!("failed to re-read config from {}", path.display()))?;
-            self.reload_config(&cfg)
+            self.reload_config(&cfg).await
         } else {
-            self.reload_tls()?;
+            self.reload_tls().await?;
             Ok(crate::reload::ReloadReport::default())
         }
     }
+}
+
+fn is_api_inbound(ib: &InboundConfig, api_tag: Option<&str>) -> bool {
+    ib.protocol.eq_ignore_ascii_case("dokodemo-door")
+        && api_tag.is_some()
+        && ib.tag.as_deref() == api_tag
 }
 
 struct BoundInbound {
@@ -154,11 +224,176 @@ struct BoundInbound {
     accept_proxy_protocol: bool,
 }
 
-pub struct Server {
-    inbounds: Vec<BoundInbound>,
+/// Metadata summary for a live running inbound.
+#[derive(Clone)]
+pub struct LiveInboundInfo {
+    pub tag: String,
+    pub protocol: InboundProtocol,
+    pub addrs: Vec<SocketAddr>,
+}
+
+struct LiveInboundEntry {
+    protocol: InboundProtocol,
+    addrs: Vec<SocketAddr>,
+    shutdown_tx: watch::Sender<bool>,
+    handles: Vec<JoinHandle<()>>,
+    tls_acceptor: Option<ReloadableTlsAcceptor>,
+}
+
+/// Manages the lifecycle of all live inbound listeners, supporting dynamic `AddInbound` and
+/// `RemoveInbound` at runtime (for 3x-ui / Marzban / XrayR panels) without restarting the node.
+pub struct InboundManager {
     services: SessionServices,
-    api_server: Option<BoundApiServer>,
     handshake_timeout: Duration,
+    entries: Mutex<HashMap<String, LiveInboundEntry>>,
+}
+
+impl InboundManager {
+    fn new(services: SessionServices, handshake_timeout: Duration) -> Self {
+        Self {
+            services,
+            handshake_timeout,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Dynamically validates, binds, and starts a new inbound listener at runtime.
+    pub async fn add_inbound(&self, cfg: InboundConfig) -> Result<Vec<SocketAddr>> {
+        let tag = cfg
+            .tag
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("dynamic inbound requires a non-empty 'tag'"))?;
+        crate::config::validate_inbound(&cfg, 0, None)?;
+
+        {
+            let guard = self.entries.lock().await;
+            if guard.contains_key(&tag) {
+                bail!("inbound '{tag}' already exists");
+            }
+        }
+
+        let bound_list = bind_inbound_ports(&cfg, 0).await?;
+        let addrs: Vec<SocketAddr> = bound_list.iter().map(|b| b.local_addr).collect();
+        self.register_and_spawn(tag, bound_list).await?;
+        Ok(addrs)
+    }
+
+    /// Starts the bound listeners and records them under `tag`. The duplicate check and the
+    /// insert happen under one lock, so two concurrent adds of the same tag cannot both win;
+    /// the loser's listeners are dropped (closed) without being started.
+    async fn register_and_spawn(&self, tag: String, bound_list: Vec<BoundInbound>) -> Result<()> {
+        let Some(first) = bound_list.first() else {
+            bail!("inbound '{tag}' has no ports to listen on");
+        };
+        let protocol = first.handler.clone();
+        let tls_acceptor = match &first.security {
+            SecurityLayer::Tls(acc) => Some(acc.clone()),
+            _ => None,
+        };
+        let addrs: Vec<SocketAddr> = bound_list.iter().map(|b| b.local_addr).collect();
+
+        let mut guard = self.entries.lock().await;
+        if guard.contains_key(&tag) {
+            bail!("inbound '{tag}' already exists");
+        }
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut handles = Vec::with_capacity(bound_list.len() * 2);
+        for inbound in bound_list {
+            handles.extend(spawn_bound_inbound(
+                inbound,
+                self.services.clone(),
+                self.handshake_timeout,
+                shutdown_rx.clone(),
+            ));
+        }
+        guard.insert(
+            tag,
+            LiveInboundEntry {
+                protocol,
+                addrs,
+                shutdown_tx,
+                handles,
+                tls_acceptor,
+            },
+        );
+        Ok(())
+    }
+
+    /// Stops and removes a running inbound by tag, releasing its bound listening port(s).
+    pub async fn remove_inbound(&self, tag: &str) -> bool {
+        let entry = {
+            let mut guard = self.entries.lock().await;
+            guard.remove(tag)
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        let _ = entry.shutdown_tx.send(true);
+        for h in entry.handles {
+            let _ = h.await;
+        }
+        tracing::info!(inbound = %tag, "dynamically removed inbound listener");
+        true
+    }
+
+    pub async fn get_protocol(&self, tag: &str) -> Option<InboundProtocol> {
+        let guard = self.entries.lock().await;
+        guard.get(tag).map(|e| e.protocol.clone())
+    }
+
+    pub async fn list_inbounds(&self) -> Vec<LiveInboundInfo> {
+        let guard = self.entries.lock().await;
+        let mut out: Vec<LiveInboundInfo> = guard
+            .iter()
+            .map(|(tag, e)| LiveInboundInfo {
+                tag: tag.clone(),
+                protocol: e.protocol.clone(),
+                addrs: e.addrs.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.tag.cmp(&b.tag));
+        out
+    }
+
+    pub async fn reload_all_tls(&self) -> Result<()> {
+        let acceptors: Vec<(String, ReloadableTlsAcceptor)> = {
+            let guard = self.entries.lock().await;
+            guard
+                .iter()
+                .filter_map(|(t, e)| e.tls_acceptor.as_ref().map(|a| (t.clone(), a.clone())))
+                .collect()
+        };
+        for (tag, acc) in acceptors {
+            acc.reload().with_context(|| {
+                format!("failed to reload TLS certificates for inbound '{tag}'")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub async fn shutdown_all(&self) {
+        let drained: Vec<LiveInboundEntry> = {
+            let mut guard = self.entries.lock().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for entry in &drained {
+            let _ = entry.shutdown_tx.send(true);
+        }
+        for entry in drained {
+            for h in entry.handles {
+                let _ = h.await;
+            }
+        }
+    }
+}
+
+pub struct Server {
+    initial_inbounds: Vec<(String, Vec<BoundInbound>)>,
+    bound_summary: Vec<(String, SocketAddr)>,
+    services: SessionServices,
+    inbound_manager: Arc<InboundManager>,
+    api_server: Option<BoundApiServer>,
     tls_reload: TlsReloadHandle,
     reload_handle: ReloadHandle,
     observatory: Arc<ObservatoryState>,
@@ -234,8 +469,8 @@ impl Server {
             }
         }
 
-        let mut inbounds = Vec::with_capacity(config.inbounds.len());
-        let mut inbound_registry = HashMap::new();
+        let mut initial_inbounds = Vec::with_capacity(config.inbounds.len());
+        let mut bound_summary = Vec::with_capacity(config.inbounds.len());
         let mut tls_acceptors = Vec::new();
 
         for (idx, icfg) in config.inbounds.iter().enumerate() {
@@ -243,8 +478,7 @@ impl Server {
                 .tag
                 .clone()
                 .unwrap_or_else(|| format!("inbound[{idx}]"));
-            if icfg.protocol.eq_ignore_ascii_case("dokodemo-door") && api_tag == Some(tag.as_str())
-            {
+            if is_api_inbound(icfg, api_tag) {
                 let ip: IpAddr = match &icfg.listen {
                     Some(s) => s.parse()?,
                     None => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -254,34 +488,49 @@ impl Server {
             }
 
             let bound_list = bind_inbound_ports(icfg, idx).await?;
+            for b in &bound_list {
+                bound_summary.push((tag.clone(), b.local_addr));
+            }
             if let Some(first) = bound_list.first() {
-                inbound_registry.insert(tag.clone(), first.handler.clone());
                 if let SecurityLayer::Tls(ref acc) = first.security {
                     tls_acceptors.push((tag.clone(), acc.clone()));
                 }
             }
-            inbounds.extend(bound_list);
+            initial_inbounds.push((tag, bound_list));
         }
+
+        let services = SessionServices {
+            router: hot_router.clone(),
+            stats: stats.clone(),
+            dns: Arc::clone(&dns),
+            access_log,
+        };
+        let inbound_manager = Arc::new(InboundManager::new(services.clone(), handshake_timeout));
 
         let tls_reload = TlsReloadHandle {
             acceptors: tls_acceptors,
         };
         let reload_handle = ReloadHandle {
-            inbound_handlers: inbound_registry.clone(),
-            inbound_configs: Arc::new(std::sync::Mutex::new(config.inbounds.clone())),
-            tls_reload: tls_reload.clone(),
-            router: hot_router.clone(),
-            dns: Arc::clone(&dns),
+            inbound_manager: Arc::clone(&inbound_manager),
+            inbound_configs: Arc::new(Mutex::new(
+                config
+                    .inbounds
+                    .iter()
+                    .filter(|ib| !is_api_inbound(ib, api_tag))
+                    .cloned()
+                    .collect(),
+            )),
+            api_tag: api_tag.map(str::to_string),
+            router: hot_router,
+            dns,
             observatory: Arc::clone(&observatory),
             config_path,
         };
 
         let api_server = if let Some(addr) = api_bind_addr {
             let ctx = Arc::new(ApiContext {
-                stats: stats
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(StatsRegistry::new())),
-                inbounds: inbound_registry,
+                stats: stats.unwrap_or_else(|| Arc::new(StatsRegistry::new())),
+                inbound_manager: Arc::clone(&inbound_manager),
                 observatory: Arc::clone(&observatory),
                 reload_handle: Some(reload_handle.clone()),
             });
@@ -291,15 +540,11 @@ impl Server {
         };
 
         Ok(Self {
-            inbounds,
-            services: SessionServices {
-                router: hot_router,
-                stats,
-                dns,
-                access_log,
-            },
+            initial_inbounds,
+            bound_summary,
+            services,
+            inbound_manager,
             api_server,
-            handshake_timeout,
             tls_reload,
             reload_handle,
             observatory,
@@ -308,10 +553,11 @@ impl Server {
     }
 
     pub fn bound_addrs(&self) -> Vec<(String, SocketAddr)> {
-        self.inbounds
-            .iter()
-            .map(|i| (i.tag.clone(), i.local_addr))
-            .collect()
+        self.bound_summary.clone()
+    }
+
+    pub fn inbound_manager(&self) -> Arc<InboundManager> {
+        Arc::clone(&self.inbound_manager)
     }
 
     pub fn api_addr(&self) -> Option<SocketAddr> {
@@ -343,7 +589,18 @@ impl Server {
         F: Future<Output = ()>,
     {
         let (tx, rx) = watch::channel(false);
-        let mut handles = Vec::with_capacity(self.inbounds.len() * 2 + 3);
+        let mut handles = Vec::with_capacity(4);
+
+        // Register & spawn all initial inbounds via InboundManager
+        for (tag, bound_list) in self.initial_inbounds {
+            if let Err(e) = self
+                .inbound_manager
+                .register_and_spawn(tag, bound_list)
+                .await
+            {
+                tracing::error!(error = %e, "failed to start inbound");
+            }
+        }
 
         // Spawn Observatory active health-checker if configured
         if let Some(obs_runner) = self.observatory_runner {
@@ -366,7 +623,7 @@ impl Server {
                         tokio::select! {
                             _ = hup_rx.changed() => break,
                             _ = sighup.recv() => {
-                                if let Err(e) = reload_handle.reload_from_disk() {
+                                if let Err(e) = reload_handle.reload_from_disk().await {
                                     tracing::error!(error = %e, "SIGHUP hot reload failed; keeping active config");
                                 }
                             }
@@ -383,232 +640,236 @@ impl Server {
             }));
         }
 
-        let handshake_timeout = self.handshake_timeout;
-
-        for inbound in self.inbounds {
-            let services = self.services.clone();
-            let mut shutdown_rx = rx.clone();
-
-            if let (Some(udp_sock), InboundProtocol::Shadowsocks(ss)) =
-                (inbound.udp_listener, &inbound.handler)
-            {
-                let ss_c = Arc::clone(ss);
-                let router_u = services.router.current();
-                let stats_u = services.stats.clone();
-                let rx_u = rx.clone();
-                handles.push(tokio::spawn(async move {
-                    ss_c.serve_udp(udp_sock, router_u, stats_u, rx_u).await;
-                }));
-            }
-
-            let sec_label = match &inbound.security {
-                SecurityLayer::None => "none",
-                SecurityLayer::Tls(_) => "tls",
-                SecurityLayer::Reality(_) => "reality",
-            };
-            let trans_label = match &inbound.transport {
-                TransportLayer::Tcp => "tcp",
-                TransportLayer::WebSocket(_) => "ws",
-                TransportLayer::HttpUpgrade(_) => "httpupgrade",
-                TransportLayer::Grpc(_) => "grpc",
-                TransportLayer::Xhttp(_) => "xhttp",
-            };
-
-            tracing::info!(
-                inbound = %inbound.tag,
-                protocol = inbound.handler.protocol_name(),
-                addr = %inbound.local_addr,
-                transport = trans_label,
-                security = sec_label,
-                "listening for connections"
-            );
-
-            let handle = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => {
-                            tracing::info!(inbound = %inbound.tag, "stopping inbound listener");
-                            break;
-                        }
-                        accepted = inbound.listener.accept() => {
-                            let (mut tcp_stream, mut peer_addr) = match accepted {
-                                Ok(pair) => pair,
-                                Err(e) => {
-                                    tracing::warn!(inbound = %inbound.tag, error = %e, "failed to accept TCP connection");
-                                    continue;
-                                }
-                            };
-
-                            apply_tcp_sockopt(&tcp_stream, inbound.sockopt.as_ref());
-
-                            let security = inbound.security.clone();
-                            let transport = inbound.transport.clone();
-                            let handler = inbound.handler.clone();
-                            let services = services.clone();
-                            let mut local_addr = inbound.local_addr;
-                            let accept_pp = inbound.accept_proxy_protocol;
-
-                            tokio::spawn(async move {
-                                if accept_pp {
-                                    match tokio::time::timeout(
-                                        handshake_timeout,
-                                        read_proxy_protocol(&mut tcp_stream),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Ok(Some(info))) => {
-                                            peer_addr = info.src;
-                                            local_addr = info.dst;
-                                        }
-                                        Ok(Ok(None)) => {}
-                                        Ok(Err(e)) => {
-                                            tracing::debug!(%peer_addr, error = %e, "PROXY protocol header invalid");
-                                            return;
-                                        }
-                                        Err(_) => {
-                                            tracing::debug!(%peer_addr, "PROXY protocol header timed out");
-                                            return;
-                                        }
-                                    }
-                                }
-
-                                let (stream, meta) = match security {
-                                    SecurityLayer::None => (
-                                        InboundStream::Plain(tcp_stream),
-                                        ConnectionMeta {
-                                            peer_addr,
-                                            local_addr,
-                                            sni: None,
-                                            alpn: None,
-                                            is_tls_or_reality: false,
-                                        },
-                                    ),
-                                    SecurityLayer::Tls(reloadable) => {
-                                        let acceptor = reloadable.current();
-                                        let handshake = tokio::time::timeout(
-                                            handshake_timeout,
-                                            acceptor.accept(TlsRecordReader::new(tcp_stream)),
-                                        )
-                                        .await;
-                                        let Ok(handshake) = handshake else {
-                                            tracing::debug!(%peer_addr, "TLS handshake timed out");
-                                            return;
-                                        };
-                                        match handshake {
-                                            Ok(tls_stream) => {
-                                                let (_, conn) = tls_stream.get_ref();
-                                                let sni = conn.server_name().map(|s| s.to_string());
-                                                let alpn = conn
-                                                    .alpn_protocol()
-                                                    .map(|b| String::from_utf8_lossy(b).into_owned());
-                                                (
-                                                    InboundStream::Tls(Box::new(tls_stream)),
-                                                    ConnectionMeta {
-                                                        peer_addr,
-                                                        local_addr,
-                                                        sni,
-                                                        alpn,
-                                                        is_tls_or_reality: true,
-                                                    },
-                                                )
-                                            }
-                                            Err(e) => {
-                                                tracing::debug!(%peer_addr, error = %e, "TLS handshake failed");
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    SecurityLayer::Reality(acceptor) => {
-                                        match acceptor.accept(tcp_stream, peer_addr, local_addr).await {
-                                            Ok(RealityAcceptOutcome::Authenticated { stream, meta, client_version }) => {
-                                                tracing::debug!(%peer_addr, ?client_version, "authenticated REALITY client");
-                                                (InboundStream::Reality(stream), meta)
-                                            }
-                                            Ok(RealityAcceptOutcome::MirroredToDest) => {
-                                                return;
-                                            }
-                                            Err(e) => {
-                                                tracing::debug!(%peer_addr, error = %e, "REALITY accept failed");
-                                                return;
-                                            }
-                                        }
-                                    }
-                                };
-
-                                match transport {
-                                    TransportLayer::Tcp => {
-                                        if let Err(e) = handler.handle_connection(stream, meta, services).await {
-                                            tracing::debug!(%peer_addr, error = %e, "connection ended with error");
-                                        }
-                                    }
-                                    TransportLayer::WebSocket(ws_acceptor) => {
-                                        let ws_res = tokio::time::timeout(
-                                            handshake_timeout,
-                                            ws_acceptor.accept(stream),
-                                        )
-                                        .await;
-                                        match ws_res {
-                                            Ok(Ok(ws_stream)) => {
-                                                if let Err(e) = handler.handle_connection(ws_stream, meta, services).await {
-                                                    tracing::debug!(%peer_addr, error = %e, "WS connection ended with error");
-                                                }
-                                            }
-                                            Ok(Err(e)) => {
-                                                tracing::debug!(%peer_addr, error = %e, "WebSocket handshake failed");
-                                            }
-                                            Err(_) => {
-                                                tracing::debug!(%peer_addr, "WebSocket handshake timed out");
-                                            }
-                                        }
-                                    }
-                                    TransportLayer::HttpUpgrade(hu_acceptor) => {
-                                        let hu_res = tokio::time::timeout(
-                                            handshake_timeout,
-                                            hu_acceptor.accept(stream),
-                                        )
-                                        .await;
-                                        match hu_res {
-                                            Ok(Ok(upgraded)) => {
-                                                if let Err(e) = handler.handle_connection(upgraded, meta, services).await {
-                                                    tracing::debug!(%peer_addr, error = %e, "HTTPUpgrade connection ended with error");
-                                                }
-                                            }
-                                            Ok(Err(e)) => {
-                                                tracing::debug!(%peer_addr, error = %e, "HTTPUpgrade handshake failed");
-                                            }
-                                            Err(_) => {
-                                                tracing::debug!(%peer_addr, "HTTPUpgrade handshake timed out");
-                                            }
-                                        }
-                                    }
-                                    TransportLayer::Grpc(grpc_acceptor) => {
-                                        grpc_acceptor
-                                            .serve_connection(stream, meta, handler, services)
-                                            .await;
-                                    }
-                                    TransportLayer::Xhttp(xhttp_acceptor) => {
-                                        xhttp_acceptor
-                                            .serve_connection(stream, meta, handler, services)
-                                            .await;
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            });
-            handles.push(handle);
-        }
-
         shutdown.await;
         tracing::info!("shutdown signal received, stopping oxray");
         let _ = tx.send(true);
+        self.inbound_manager.shutdown_all().await;
 
         for h in handles {
             let _ = h.await;
         }
         Ok(())
     }
+}
+
+fn spawn_bound_inbound(
+    inbound: BoundInbound,
+    services: SessionServices,
+    handshake_timeout: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Vec<JoinHandle<()>> {
+    let mut handles = Vec::with_capacity(2);
+
+    if let (Some(udp_sock), InboundProtocol::Shadowsocks(ss)) =
+        (inbound.udp_listener, &inbound.handler)
+    {
+        let ss_c = Arc::clone(ss);
+        let router_u = services.router.clone();
+        let stats_u = services.stats.clone();
+        let rx_u = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            ss_c.serve_udp(udp_sock, router_u, stats_u, rx_u).await;
+        }));
+    }
+
+    let sec_label = match &inbound.security {
+        SecurityLayer::None => "none",
+        SecurityLayer::Tls(_) => "tls",
+        SecurityLayer::Reality(_) => "reality",
+    };
+    let trans_label = match &inbound.transport {
+        TransportLayer::Tcp => "tcp",
+        TransportLayer::WebSocket(_) => "ws",
+        TransportLayer::HttpUpgrade(_) => "httpupgrade",
+        TransportLayer::Grpc(_) => "grpc",
+        TransportLayer::Xhttp(_) => "xhttp",
+    };
+
+    tracing::info!(
+        inbound = %inbound.tag,
+        protocol = inbound.handler.protocol_name(),
+        addr = %inbound.local_addr,
+        transport = trans_label,
+        security = sec_label,
+        "listening for connections"
+    );
+
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    tracing::info!(inbound = %inbound.tag, "stopping inbound listener");
+                    break;
+                }
+                accepted = inbound.listener.accept() => {
+                    let (mut tcp_stream, mut peer_addr) = match accepted {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            tracing::warn!(inbound = %inbound.tag, error = %e, "failed to accept TCP connection");
+                            continue;
+                        }
+                    };
+
+                    apply_tcp_sockopt(&tcp_stream, inbound.sockopt.as_ref());
+
+                    let security = inbound.security.clone();
+                    let transport = inbound.transport.clone();
+                    let handler = inbound.handler.clone();
+                    let services = services.clone();
+                    let mut local_addr = inbound.local_addr;
+                    let accept_pp = inbound.accept_proxy_protocol;
+
+                    tokio::spawn(async move {
+                        if accept_pp {
+                            match tokio::time::timeout(
+                                handshake_timeout,
+                                read_proxy_protocol(&mut tcp_stream),
+                            )
+                            .await
+                            {
+                                Ok(Ok(Some(info))) => {
+                                    peer_addr = info.src;
+                                    local_addr = info.dst;
+                                }
+                                Ok(Ok(None)) => {}
+                                Ok(Err(e)) => {
+                                    tracing::debug!(%peer_addr, error = %e, "PROXY protocol header invalid");
+                                    return;
+                                }
+                                Err(_) => {
+                                    tracing::debug!(%peer_addr, "PROXY protocol header timed out");
+                                    return;
+                                }
+                            }
+                        }
+
+                        let (stream, meta) = match security {
+                            SecurityLayer::None => (
+                                InboundStream::Plain(tcp_stream),
+                                ConnectionMeta {
+                                    peer_addr,
+                                    local_addr,
+                                    sni: None,
+                                    alpn: None,
+                                    is_tls_or_reality: false,
+                                },
+                            ),
+                            SecurityLayer::Tls(reloadable) => {
+                                let acceptor = reloadable.current();
+                                let handshake = tokio::time::timeout(
+                                    handshake_timeout,
+                                    acceptor.accept(TlsRecordReader::new(tcp_stream)),
+                                )
+                                .await;
+                                let Ok(handshake) = handshake else {
+                                    tracing::debug!(%peer_addr, "TLS handshake timed out");
+                                    return;
+                                };
+                                match handshake {
+                                    Ok(tls_stream) => {
+                                        let (_, conn) = tls_stream.get_ref();
+                                        let sni = conn.server_name().map(|s| s.to_string());
+                                        let alpn = conn
+                                            .alpn_protocol()
+                                            .map(|b| String::from_utf8_lossy(b).into_owned());
+                                        (
+                                            InboundStream::Tls(Box::new(tls_stream)),
+                                            ConnectionMeta {
+                                                peer_addr,
+                                                local_addr,
+                                                sni,
+                                                alpn,
+                                                is_tls_or_reality: true,
+                                            },
+                                        )
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!(%peer_addr, error = %e, "TLS handshake failed");
+                                        return;
+                                    }
+                                }
+                            }
+                            SecurityLayer::Reality(acceptor) => {
+                                match acceptor.accept(tcp_stream, peer_addr, local_addr).await {
+                                    Ok(RealityAcceptOutcome::Authenticated { stream, meta, client_version }) => {
+                                        tracing::debug!(%peer_addr, ?client_version, "authenticated REALITY client");
+                                        (InboundStream::Reality(stream), meta)
+                                    }
+                                    Ok(RealityAcceptOutcome::MirroredToDest) => {
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!(%peer_addr, error = %e, "REALITY accept failed");
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+
+                        match transport {
+                            TransportLayer::Tcp => {
+                                if let Err(e) = handler.handle_connection(stream, meta, services).await {
+                                    tracing::debug!(%peer_addr, error = %e, "connection ended with error");
+                                }
+                            }
+                            TransportLayer::WebSocket(ws_acceptor) => {
+                                let ws_res = tokio::time::timeout(
+                                    handshake_timeout,
+                                    ws_acceptor.accept(stream),
+                                )
+                                .await;
+                                match ws_res {
+                                    Ok(Ok(ws_stream)) => {
+                                        if let Err(e) = handler.handle_connection(ws_stream, meta, services).await {
+                                            tracing::debug!(%peer_addr, error = %e, "WS connection ended with error");
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
+                                        tracing::debug!(%peer_addr, error = %e, "WebSocket handshake failed");
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!(%peer_addr, "WebSocket handshake timed out");
+                                    }
+                                }
+                            }
+                            TransportLayer::HttpUpgrade(hu_acceptor) => {
+                                let hu_res = tokio::time::timeout(
+                                    handshake_timeout,
+                                    hu_acceptor.accept(stream),
+                                )
+                                .await;
+                                match hu_res {
+                                    Ok(Ok(upgraded)) => {
+                                        if let Err(e) = handler.handle_connection(upgraded, meta, services).await {
+                                            tracing::debug!(%peer_addr, error = %e, "HTTPUpgrade connection ended with error");
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
+                                        tracing::debug!(%peer_addr, error = %e, "HTTPUpgrade handshake failed");
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!(%peer_addr, "HTTPUpgrade handshake timed out");
+                                    }
+                                }
+                            }
+                            TransportLayer::Grpc(grpc_acceptor) => {
+                                grpc_acceptor
+                                    .serve_connection(stream, meta, handler, services)
+                                    .await;
+                            }
+                            TransportLayer::Xhttp(xhttp_acceptor) => {
+                                xhttp_acceptor
+                                    .serve_connection(stream, meta, handler, services)
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+    handles.push(handle);
+    handles
 }
 
 async fn bind_inbound_ports(cfg: &InboundConfig, idx: usize) -> Result<Vec<BoundInbound>> {
@@ -748,11 +1009,10 @@ async fn bind_inbound_ports(cfg: &InboundConfig, idx: usize) -> Result<Vec<Bound
         }
     }
 
-    let reuse_port = sockopt_cfg.as_ref().is_some_and(|s| s.reuse_port);
     let mut out = Vec::with_capacity(ports.len());
     for port in ports {
         let bind_addr = SocketAddr::new(listen_ip, port);
-        let listener = bind_tcp_listener(bind_addr, reuse_port)
+        let listener = bind_tcp_listener(bind_addr, sockopt_cfg.as_ref())
             .await
             .with_context(|| format!("{tag}: failed to bind {bind_addr}"))?;
         let local_addr = listener.local_addr()?;
@@ -786,8 +1046,18 @@ async fn bind_inbound_ports(cfg: &InboundConfig, idx: usize) -> Result<Vec<Bound
     Ok(out)
 }
 
-async fn bind_tcp_listener(bind_addr: SocketAddr, reuse_port: bool) -> Result<TcpListener> {
-    if !reuse_port {
+async fn bind_tcp_listener(
+    bind_addr: SocketAddr,
+    sockopt: Option<&SockoptConfig>,
+) -> Result<TcpListener> {
+    let reuse_port = sockopt.is_some_and(|s| s.reuse_port);
+    let special = sockopt.is_some_and(|s| {
+        s.reuse_port
+            || s.mark.is_some_and(|m| m > 0)
+            || s.interface.as_deref().is_some_and(|i| !i.is_empty())
+            || s.tcp_fast_open.unwrap_or(false)
+    });
+    if !special {
         return Ok(TcpListener::bind(bind_addr).await?);
     }
     let domain = if bind_addr.is_ipv4() {
@@ -798,7 +1068,11 @@ async fn bind_tcp_listener(bind_addr: SocketAddr, reuse_port: bool) -> Result<Tc
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     sock.set_reuse_address(true)?;
     #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
-    sock.set_reuse_port(true)?;
+    if reuse_port {
+        sock.set_reuse_port(true)?;
+    }
+    crate::net::sockopt::apply_pre_connect(socket2::SockRef::from(&sock), sockopt)?;
+    crate::net::sockopt::apply_listener_fast_open(socket2::SockRef::from(&sock), sockopt);
     sock.set_nonblocking(true)?;
     sock.bind(&bind_addr.into())?;
     sock.listen(1024)?;

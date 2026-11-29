@@ -82,6 +82,8 @@ pub enum DnsServerSpec {
         address: String,
         #[serde(default)]
         port: Option<u16>,
+        #[serde(default)]
+        domains: Vec<String>,
     },
 }
 
@@ -418,6 +420,7 @@ pub struct RealitySettings {
     pub xver: u8,
     #[serde(default)]
     pub server_names: Vec<String>,
+    #[serde(default)]
     pub private_key: String,
     #[serde(default)]
     pub min_client_ver: String,
@@ -427,6 +430,12 @@ pub struct RealitySettings {
     pub max_time_diff: u64,
     #[serde(default)]
     pub short_ids: Vec<String>,
+    // Client-side REALITY outbound fields
+    pub server_name: Option<String>,
+    pub public_key: Option<String>,
+    pub short_id: Option<String>,
+    pub fingerprint: Option<String>,
+    pub mldsa65_verify: Option<String>,
 }
 
 impl RealitySettings {
@@ -523,6 +532,9 @@ pub struct SockoptConfig {
     pub accept_proxy_protocol: bool,
     #[serde(default)]
     pub reuse_port: bool,
+    pub mark: Option<u32>,
+    pub interface: Option<String>,
+    pub tcp_fast_open: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -768,150 +780,14 @@ impl XrayConfig {
         if self.inbounds.is_empty() {
             bail!("config must define at least one inbound");
         }
+        if let Some(dns) = &self.dns {
+            crate::net::dns::DnsResolver::from_config(dns).context("invalid dns config")?;
+        }
 
         let api_tag = self.api.as_ref().map(|a| a.tag.as_str());
 
         for (idx, inbound) in self.inbounds.iter().enumerate() {
-            let tag = inbound
-                .tag
-                .clone()
-                .unwrap_or_else(|| format!("inbound[{idx}]"));
-            let _ports = inbound
-                .port
-                .to_ports()
-                .with_context(|| format!("{tag}: invalid port"))?;
-
-            if let Some(listen) = &inbound.listen {
-                listen
-                    .parse::<IpAddr>()
-                    .with_context(|| format!("{tag}: invalid listen IP '{listen}'"))?;
-            }
-
-            let proto = inbound.protocol.to_ascii_lowercase();
-            match proto.as_str() {
-                "vless" => {
-                    let settings: VlessInboundSettings =
-                        serde_json::from_value(inbound.settings.clone())
-                            .with_context(|| format!("{tag}: invalid vless settings"))?;
-                    if let Some(dec) = &settings.decryption {
-                        if !dec.eq_ignore_ascii_case("none") && !dec.is_empty() {
-                            bail!("{tag}: unsupported VLESS decryption '{dec}', expected 'none'");
-                        }
-                    }
-                    if settings.clients.is_empty() {
-                        bail!("{tag}: vless inbound must have at least one client");
-                    }
-                    for c in &settings.clients {
-                        Uuid::parse_str(&c.id)
-                            .with_context(|| format!("{tag}: invalid client UUID '{}'", c.id))?;
-                        match c.flow.as_str() {
-                            "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => {}
-                            other => bail!(
-                                "{tag}: unsupported VLESS flow '{other}' (supported: '', 'xtls-rprx-vision', 'xtls-rprx-vision-udp443')"
-                            ),
-                        }
-                    }
-                }
-                "trojan" => {
-                    let settings: TrojanInboundSettings =
-                        serde_json::from_value(inbound.settings.clone())
-                            .with_context(|| format!("{tag}: invalid trojan settings"))?;
-                    if settings.clients.is_empty() {
-                        bail!("{tag}: trojan inbound must have at least one client");
-                    }
-                    for c in &settings.clients {
-                        if c.password.is_empty() {
-                            bail!("{tag}: trojan client password must not be empty");
-                        }
-                    }
-                }
-                "shadowsocks" => {
-                    let settings: ShadowsocksInboundSettings =
-                        serde_json::from_value(inbound.settings.clone())
-                            .with_context(|| format!("{tag}: invalid shadowsocks settings"))?;
-                    crate::protocol::shadowsocks::validate_settings(&settings)
-                        .with_context(|| format!("{tag}: invalid shadowsocks 2022 settings"))?;
-                }
-                "vmess" => {
-                    let settings: VmessInboundSettings =
-                        serde_json::from_value(inbound.settings.clone())
-                            .with_context(|| format!("{tag}: invalid vmess settings"))?;
-                    if settings.clients.is_empty() {
-                        bail!("{tag}: vmess inbound must have at least one client");
-                    }
-                    for c in &settings.clients {
-                        Uuid::parse_str(&c.id)
-                            .with_context(|| format!("{tag}: invalid vmess UUID '{}'", c.id))?;
-                        if c.alter_id != 0 {
-                            bail!(
-                                "{tag}: legacy VMess alterId={} is unsupported (only AEAD alterId=0 is supported)",
-                                c.alter_id
-                            );
-                        }
-                    }
-                }
-                "dokodemo-door" if api_tag == Some(tag.as_str()) => {}
-                other => bail!(
-                    "{tag}: unsupported inbound protocol '{other}' (currently supported: vless, vmess, trojan, shadowsocks)"
-                ),
-            }
-
-            if let Some(stream) = &inbound.stream_settings {
-                let net = stream
-                    .network
-                    .as_deref()
-                    .unwrap_or("tcp")
-                    .to_ascii_lowercase();
-                if !matches!(
-                    net.as_str(),
-                    "tcp"
-                        | "raw"
-                        | "ws"
-                        | "websocket"
-                        | "httpupgrade"
-                        | "grpc"
-                        | "xhttp"
-                        | "splithttp"
-                ) {
-                    bail!(
-                        "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw, ws, httpupgrade, grpc, xhttp)"
-                    );
-                }
-
-                let sec = stream
-                    .security
-                    .as_deref()
-                    .unwrap_or("none")
-                    .to_ascii_lowercase();
-                match sec.as_str() {
-                    "none" | "" => {}
-                    "tls" => {
-                        let tls = stream.tls_settings.as_ref().with_context(|| {
-                            format!("{tag}: security is 'tls' but tlsSettings is missing")
-                        })?;
-                        if tls.certificates.is_empty() {
-                            bail!("{tag}: tlsSettings.certificates must not be empty");
-                        }
-                    }
-                    "reality" => {
-                        let reality = stream.reality_settings.as_ref().with_context(|| {
-                            format!("{tag}: security is 'reality' but realitySettings is missing")
-                        })?;
-                        if reality.dest.is_none() {
-                            bail!("{tag}: realitySettings.dest (or target) is required");
-                        }
-                        reality
-                            .decode_private_key()
-                            .with_context(|| format!("{tag}: invalid reality privateKey"))?;
-                        reality
-                            .decode_short_ids()
-                            .with_context(|| format!("{tag}: invalid reality shortIds"))?;
-                    }
-                    other => bail!(
-                        "{tag}: unsupported security '{other}' (currently supported: none, tls, reality)"
-                    ),
-                }
-            }
+            validate_inbound(inbound, idx, api_tag)?;
         }
 
         let mut outbound_tags = HashSet::with_capacity(self.outbounds.len() + 1);
@@ -930,6 +806,7 @@ impl XrayConfig {
                 }
             }
             let proto = outbound.protocol.to_ascii_lowercase();
+            validate_outbound_stream(&tag, &proto, outbound.stream_settings.as_ref())?;
             match proto.as_str() {
                 "freedom" | "blackhole" => {}
                 "socks" => {
@@ -954,6 +831,24 @@ impl XrayConfig {
                         .with_context(|| format!("{tag}: vless outbound vnext requires a user"))?;
                     Uuid::parse_str(&user.id)
                         .with_context(|| format!("{tag}: invalid vless outbound user UUID"))?;
+                    if !user.flow.is_empty() {
+                        bail!(
+                            "{tag}: VLESS outbound flow '{}' is not supported yet; remove it (the upstream user must then have no flow)",
+                            user.flow
+                        );
+                    }
+                    if let Some(rs) = outbound
+                        .stream_settings
+                        .as_ref()
+                        .filter(|ss| ss.security.as_deref().is_some_and(|x| x.eq_ignore_ascii_case("reality")))
+                        .and_then(|ss| ss.reality_settings.as_ref())
+                    {
+                        crate::transport::reality_client::RealityClientConfig::from_settings(
+                            &first.address,
+                            rs,
+                        )
+                        .with_context(|| format!("{tag}: invalid realitySettings"))?;
+                    }
                 }
                 "http" => {
                     let h: HttpOutboundSettings =
@@ -1068,4 +963,190 @@ impl XrayConfig {
 
         Ok(())
     }
+}
+
+/// Checks that an outbound's transport and security are ones oxray implements for that
+/// protocol, instead of silently connecting with something else.
+fn validate_outbound_stream(tag: &str, proto: &str, ss: Option<&StreamSettings>) -> Result<()> {
+    let Some(ss) = ss else {
+        return Ok(());
+    };
+    if let Some(opt) = &ss.sockopt {
+        crate::net::sockopt::validate(opt).with_context(|| format!("{tag}: invalid sockopt"))?;
+    }
+    if matches!(proto, "freedom" | "blackhole" | "wireguard") {
+        return Ok(());
+    }
+    let net = ss.network.as_deref().unwrap_or("tcp").to_ascii_lowercase();
+    let sec = ss
+        .security
+        .as_deref()
+        .unwrap_or("none")
+        .to_ascii_lowercase();
+    let ws_ok = matches!(proto, "vless" | "trojan" | "vmess");
+    match net.as_str() {
+        "tcp" | "raw" => {}
+        "ws" | "websocket" if ws_ok => {}
+        other => bail!(
+            "{tag}: {proto} outbound over '{other}' is not supported (supported: tcp{})",
+            if ws_ok { ", ws" } else { "" }
+        ),
+    }
+    match sec.as_str() {
+        "none" | "" => {}
+        "tls" if matches!(proto, "vless" | "trojan" | "vmess" | "http") => {}
+        "reality" if proto == "vless" => {
+            if !matches!(net.as_str(), "tcp" | "raw") {
+                bail!("{tag}: REALITY only works over tcp/raw");
+            }
+            if ss.reality_settings.is_none() {
+                bail!("{tag}: security is 'reality' but realitySettings is missing");
+            }
+        }
+        other => bail!("{tag}: security '{other}' is not supported on {proto} outbounds"),
+    }
+    Ok(())
+}
+
+/// Checks one inbound the same way a full config check does (also used for inbounds added
+/// at runtime through the API).
+pub fn validate_inbound(inbound: &InboundConfig, idx: usize, api_tag: Option<&str>) -> Result<()> {
+    let tag = inbound
+        .tag
+        .clone()
+        .unwrap_or_else(|| format!("inbound[{idx}]"));
+    let _ports = inbound
+        .port
+        .to_ports()
+        .with_context(|| format!("{tag}: invalid port"))?;
+
+    if let Some(listen) = &inbound.listen {
+        listen
+            .parse::<IpAddr>()
+            .with_context(|| format!("{tag}: invalid listen IP '{listen}'"))?;
+    }
+
+    let proto = inbound.protocol.to_ascii_lowercase();
+    match proto.as_str() {
+            "vless" => {
+                let settings: VlessInboundSettings =
+                    serde_json::from_value(inbound.settings.clone())
+                        .with_context(|| format!("{tag}: invalid vless settings"))?;
+                if let Some(dec) = &settings.decryption {
+                    if !dec.eq_ignore_ascii_case("none") && !dec.is_empty() {
+                        bail!("{tag}: unsupported VLESS decryption '{dec}', expected 'none'");
+                    }
+                }
+                if settings.clients.is_empty() {
+                    bail!("{tag}: vless inbound must have at least one client");
+                }
+                for c in &settings.clients {
+                    Uuid::parse_str(&c.id)
+                        .with_context(|| format!("{tag}: invalid client UUID '{}'", c.id))?;
+                    match c.flow.as_str() {
+                        "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443" => {}
+                        other => bail!(
+                            "{tag}: unsupported VLESS flow '{other}' (supported: '', 'xtls-rprx-vision', 'xtls-rprx-vision-udp443')"
+                        ),
+                    }
+                }
+            }
+            "trojan" => {
+                let settings: TrojanInboundSettings =
+                    serde_json::from_value(inbound.settings.clone())
+                        .with_context(|| format!("{tag}: invalid trojan settings"))?;
+                if settings.clients.is_empty() {
+                    bail!("{tag}: trojan inbound must have at least one client");
+                }
+                for c in &settings.clients {
+                    if c.password.is_empty() {
+                        bail!("{tag}: trojan client password must not be empty");
+                    }
+                }
+            }
+            "shadowsocks" => {
+                let settings: ShadowsocksInboundSettings =
+                    serde_json::from_value(inbound.settings.clone())
+                        .with_context(|| format!("{tag}: invalid shadowsocks settings"))?;
+                crate::protocol::shadowsocks::validate_settings(&settings)
+                    .with_context(|| format!("{tag}: invalid shadowsocks 2022 settings"))?;
+            }
+            "vmess" => {
+                let settings: VmessInboundSettings =
+                    serde_json::from_value(inbound.settings.clone())
+                        .with_context(|| format!("{tag}: invalid vmess settings"))?;
+                if settings.clients.is_empty() {
+                    bail!("{tag}: vmess inbound must have at least one client");
+                }
+                for c in &settings.clients {
+                    Uuid::parse_str(&c.id)
+                        .with_context(|| format!("{tag}: invalid vmess UUID '{}'", c.id))?;
+                    if c.alter_id != 0 {
+                        bail!(
+                            "{tag}: legacy VMess alterId={} is unsupported (only AEAD alterId=0 is supported)",
+                            c.alter_id
+                        );
+                    }
+                }
+            }
+            "dokodemo-door" if api_tag == Some(tag.as_str()) => {}
+            other => bail!(
+                "{tag}: unsupported inbound protocol '{other}' (currently supported: vless, vmess, trojan, shadowsocks)"
+            ),
+        }
+
+    if let Some(stream) = &inbound.stream_settings {
+        if let Some(opt) = &stream.sockopt {
+            crate::net::sockopt::validate(opt)
+                .with_context(|| format!("{tag}: invalid sockopt"))?;
+        }
+        let net = stream
+            .network
+            .as_deref()
+            .unwrap_or("tcp")
+            .to_ascii_lowercase();
+        if !matches!(
+            net.as_str(),
+            "tcp" | "raw" | "ws" | "websocket" | "httpupgrade" | "grpc" | "xhttp" | "splithttp"
+        ) {
+            bail!(
+                    "{tag}: unsupported stream network '{net}' (currently supported: tcp/raw, ws, httpupgrade, grpc, xhttp)"
+                );
+        }
+
+        let sec = stream
+            .security
+            .as_deref()
+            .unwrap_or("none")
+            .to_ascii_lowercase();
+        match sec.as_str() {
+            "none" | "" => {}
+            "tls" => {
+                let tls = stream.tls_settings.as_ref().with_context(|| {
+                    format!("{tag}: security is 'tls' but tlsSettings is missing")
+                })?;
+                if tls.certificates.is_empty() {
+                    bail!("{tag}: tlsSettings.certificates must not be empty");
+                }
+            }
+            "reality" => {
+                let reality = stream.reality_settings.as_ref().with_context(|| {
+                    format!("{tag}: security is 'reality' but realitySettings is missing")
+                })?;
+                if reality.dest.is_none() {
+                    bail!("{tag}: realitySettings.dest (or target) is required");
+                }
+                reality
+                    .decode_private_key()
+                    .with_context(|| format!("{tag}: invalid reality privateKey"))?;
+                reality
+                    .decode_short_ids()
+                    .with_context(|| format!("{tag}: invalid reality shortIds"))?;
+            }
+            other => bail!(
+                "{tag}: unsupported security '{other}' (currently supported: none, tls, reality)"
+            ),
+        }
+    }
+    Ok(())
 }

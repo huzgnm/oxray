@@ -256,6 +256,11 @@ impl DomainMatcher {
     }
 }
 
+/// Parses one Xray domain rule (as used in routing rules and `dns.servers[].domains`).
+pub fn parse_domain_rule(raw: &str) -> Result<Vec<DomainEntry>> {
+    DomainMatcher::parse_many(raw)
+}
+
 impl Router {
     pub fn build(
         outbound_cfgs: &[OutboundConfig],
